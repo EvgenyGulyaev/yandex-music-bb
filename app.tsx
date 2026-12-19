@@ -1,11 +1,33 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { definePluginApp, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { definePluginApp, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "./server.ts";
 import type { AccountInfo, PlaylistSummary, Track } from "./types.ts";
-import { getSharedPlayer, type Player, type PlayerSnapshot } from "./player.ts";
+import { getSharedPlayer, type Player } from "./player.ts";
 import { accountIdentity, LatestGeneration } from "./latest.ts";
 import { Icon, YandexMusicLogo } from "@/components/ui/icon";
 import "./app.css";
+
+const DEVICE_URL = "https://ya.ru/device";
+
+interface AuthStartResult {
+  attemptId: string;
+  userCode: string;
+  expiresAt: number;
+  intervalMs: number;
+}
+
+interface AuthPollResult {
+  status: "pending" | "success" | "expired" | "denied" | "cancelled";
+  intervalMs: number;
+}
+
+type AuthFlow =
+  | { kind: "closed" }
+  | { kind: "starting" }
+  | { kind: "waiting"; attempt: AuthStartResult }
+  | { kind: "error"; message: string; retry: "auth" | "logout" }
+  | { kind: "logout" }
+  | { kind: "loggingOut" };
 
 function messageOf(error: unknown): string {
   return error instanceof Error && error.message ? error.message : "Что-то пошло не так. Попробуйте ещё раз.";
@@ -48,10 +70,26 @@ function clearLikedIdsCache(): void {
 }
 
 function updateLikedIdSet(previous: Set<string>, id: string, liked: boolean): Set<string> {
-  const updated = new Set(previous);
-  updated.delete(id);
-  if (!liked) return updated;
-  return new Set([id, ...updated]);
+  if (!liked) {
+    if (!previous.has(id)) return previous;
+    const updated = new Set(previous);
+    updated.delete(id);
+    return updated;
+  }
+  const updated = new Set<string>([id]);
+  for (const existing of previous) {
+    if (existing !== id) updated.add(existing);
+  }
+  return updated;
+}
+
+function firstLikedIds(ids: Set<string>, limit = 100): string[] {
+  const result: string[] = [];
+  for (const id of ids) {
+    if (result.length >= limit) break;
+    result.push(id);
+  }
+  return result;
 }
 
 function PlayerOverlay() {
@@ -98,7 +136,7 @@ function LikeButton({
       data-active={active}
       aria-label={active ? `Убрать из любимых: ${title}` : `В любимые: ${title}`}
       aria-pressed={active}
-      title={canLike ? (active ? "Убрать из любимых" : "В любимые") : "Нужен OAuth-токен в настройках плагина"}
+      title={canLike ? (active ? "Убрать из любимых" : "В любимые") : "Войдите, чтобы добавлять треки в любимые"}
       disabled={!canLike}
       onClick={(event) => {
         event.stopPropagation();
@@ -110,8 +148,9 @@ function LikeButton({
   );
 }
 
-function TrackRow({
+const TrackRow = memo(function TrackRow({
   track,
+  index,
   active,
   liked,
   canLike,
@@ -119,15 +158,16 @@ function TrackRow({
   onToggleLike,
 }: {
   track: Track;
+  index: number;
   active: boolean;
   liked: boolean;
   canLike: boolean;
-  onPlay: () => void;
-  onToggleLike: () => void;
+  onPlay: (index: number) => void;
+  onToggleLike: (track: Track) => void;
 }) {
   return (
     <li className="ym-track-row" data-active={active}>
-      <button type="button" className="ym-track-main" onClick={onPlay} title={`${track.title} — ${track.artists}`}>
+      <button type="button" className="ym-track-main" onClick={() => onPlay(index)} title={`${track.title} — ${track.artists}`}>
         <Cover url={track.coverUrl} />
         <span className="ym-track-text">
           <span className="ym-track-title">{track.title}</span>
@@ -135,18 +175,56 @@ function TrackRow({
         </span>
         {active ? <Icon name="Volume2" className="ym-icon-sm ym-playing-mark" /> : null}
       </button>
-      <LikeButton active={liked} canLike={canLike} onToggle={onToggleLike} title={`${track.title} — ${track.artists}`} />
+      <LikeButton active={liked} canLike={canLike} onToggle={() => onToggleLike(track)} title={`${track.title} — ${track.artists}`} />
     </li>
   );
-}
+});
 
-function NowPlaying({ player, state, liked, canLike, onToggleLike }: {
+const TrackList = memo(function TrackList({
+  player,
+  tracks,
+  context,
+  activeId,
+  likedIds,
+  likedAll = false,
+  canLike,
+  onToggleLike,
+}: {
   player: Player;
-  state: PlayerSnapshot;
+  tracks: Track[];
+  context: "search" | "likes" | "playlist";
+  activeId: string | null;
+  likedIds: Set<string>;
+  likedAll?: boolean;
+  canLike: boolean;
+  onToggleLike: (track: Track) => void;
+}) {
+  const handlePlay = useCallback((index: number) => player.playNow(tracks, index, context), [context, player, tracks]);
+  return (
+    <ul className="ym-list">
+      {tracks.map((track, index) => (
+        <TrackRow
+          key={track.id}
+          track={track}
+          index={index}
+          active={activeId === track.id}
+          liked={likedAll || likedIds.has(track.id)}
+          canLike={canLike}
+          onPlay={handlePlay}
+          onToggleLike={onToggleLike}
+        />
+      ))}
+    </ul>
+  );
+});
+
+function NowPlaying({ player, liked, canLike, onToggleLike }: {
+  player: Player;
   liked: boolean;
   canLike: boolean;
-  onToggleLike: () => void;
+  onToggleLike: (track: Track) => void;
 }) {
+  const state = useSyncExternalStore(player.subscribe, player.getSnapshot, player.getSnapshot);
   const track = state.current;
   if (!track) {
     return (
@@ -168,7 +246,7 @@ function NowPlaying({ player, state, liked, canLike, onToggleLike }: {
         <div className="ym-now-meta">
           <div className="ym-now-title-line">
             <strong className="ym-now-title" title={track.title}>{track.title}</strong>
-            <LikeButton active={liked} canLike={canLike} onToggle={onToggleLike} title={`${track.title} — ${track.artists}`} />
+            <LikeButton active={liked} canLike={canLike} onToggle={() => onToggleLike(track)} title={`${track.title} — ${track.artists}`} />
           </div>
           <div className="ym-now-subline">
             <span className="ym-now-artist" title={track.artists}>{track.artists}</span>
@@ -176,7 +254,7 @@ function NowPlaying({ player, state, liked, canLike, onToggleLike }: {
           </div>
         </div>
       </div>
-      <PlaybackProgress player={player} fallbackDuration={track.durationMs / 1000} />
+      <PlaybackProgress key={track.id} player={player} fallbackDuration={track.durationMs / 1000} />
       {state.error ? <p className="ym-error" role="alert">{state.error}</p> : null}
       <div className="ym-controls">
         <button type="button" className="ym-icon-button" aria-label="Предыдущий трек" title="Предыдущий" onClick={() => player.prev()}>
@@ -195,32 +273,58 @@ function NowPlaying({ player, state, liked, canLike, onToggleLike }: {
           <Icon name="SkipForward" className="ym-icon-md" />
         </button>
         <span className="ym-controls-spacer" />
-        <button type="button" className="ym-icon-button" aria-label={state.muted ? "Включить звук" : "Выключить звук"} title={state.muted ? "Включить звук" : "Выключить звук"} onClick={() => player.toggleMute()}>
-          <Icon name={state.muted ? "VolumeX" : "Volume2"} className="ym-icon-sm" />
-        </button>
-        <input
-          className="ym-range ym-volume"
-          type="range"
-          min={0}
-          max={1}
-          step={0.01}
-          value={state.muted ? 0 : state.volume}
-          aria-label="Громкость"
-          onChange={(event) => {
-            if (state.muted) player.toggleMute();
-            player.setVolume(Number(event.target.value));
-          }}
-        />
+        <VolumeControls player={player} />
       </div>
     </div>
   );
 }
 
+function VolumeControls({ player }: { player: Player }) {
+  const volume = useSyncExternalStore(player.subscribeVolume, player.getVolumeSnapshot, player.getVolumeSnapshot);
+  return (
+    <>
+      <button type="button" className="ym-icon-button" aria-label={volume.muted ? "Включить звук" : "Выключить звук"} title={volume.muted ? "Включить звук" : "Выключить звук"} onClick={() => player.toggleMute()}>
+        <Icon name={volume.muted ? "VolumeX" : "Volume2"} className="ym-icon-sm" />
+      </button>
+      <input
+        className="ym-range ym-volume"
+        type="range"
+        min={0}
+        max={1}
+        step={0.01}
+        value={volume.muted ? 0 : volume.volume}
+        aria-label="Громкость"
+        onChange={(event) => {
+          if (volume.muted) player.toggleMute();
+          player.setVolume(Number(event.target.value));
+        }}
+      />
+    </>
+  );
+}
+
 function PlaybackProgress({ player, fallbackDuration }: { player: Player; fallbackDuration: number }) {
   const progress = useSyncExternalStore(player.subscribeProgress, player.getProgressSnapshot, player.getProgressSnapshot);
+  const [pendingSeek, setPendingSeek] = useState<number | null>(null);
+  const pendingRef = useRef<number | null>(null);
+  const draggingRef = useRef(false);
   const duration = progress.duration > 0 ? progress.duration : fallbackDuration;
   const max = duration > 0 ? duration : 1;
-  const value = Math.max(0, Math.min(progress.currentTime, max));
+  const value = Math.max(0, Math.min(pendingSeek ?? progress.currentTime, max));
+  const finishSeek = useCallback(() => {
+    draggingRef.current = false;
+    const next = pendingRef.current;
+    if (next === null) return;
+    pendingRef.current = null;
+    setPendingSeek(null);
+    player.seek(next);
+  }, [player]);
+  const cancelSeek = useCallback(() => {
+    if (!draggingRef.current) return;
+    draggingRef.current = false;
+    pendingRef.current = null;
+    setPendingSeek(null);
+  }, []);
   return (
     <div className="ym-progress">
       <input
@@ -231,7 +335,21 @@ function PlaybackProgress({ player, fallbackDuration }: { player: Player; fallba
         step={0.1}
         value={value}
         aria-label="Позиция воспроизведения"
-        onChange={(event) => player.seek(Number(event.target.value))}
+        onPointerDown={() => {
+          draggingRef.current = true;
+        }}
+        onPointerUp={finishSeek}
+        onPointerCancel={cancelSeek}
+        onLostPointerCapture={cancelSeek}
+        onChange={(event) => {
+          const next = Number(event.target.value);
+          if (draggingRef.current) {
+            pendingRef.current = next;
+            setPendingSeek(next);
+            return;
+          }
+          player.seek(next);
+        }}
       />
       <div className="ym-times">
         <span>{formatTime(value)}</span>
@@ -241,31 +359,35 @@ function PlaybackProgress({ player, fallbackDuration }: { player: Player; fallba
   );
 }
 
-function Queue({ player, state, open, onToggle }: { player: Player; state: PlayerSnapshot; open: boolean; onToggle: () => void }) {
-  if (state.queue.length === 0) return null;
+const Queue = memo(function Queue({ player, open, onToggle }: { player: Player; open: boolean; onToggle: () => void }) {
+  const queue = useSyncExternalStore(player.subscribe, () => player.getSnapshot().queue);
+  const index = useSyncExternalStore(player.subscribe, () => player.getSnapshot().index);
+  const context = useSyncExternalStore(player.subscribe, () => player.getSnapshot().context);
+  const wave = useSyncExternalStore(player.subscribe, () => player.getSnapshot().wave);
+  if (queue.length === 0) return null;
   return (
     <div className="ym-queue">
       <div className="ym-queue-head">
         <button type="button" className="ym-queue-toggle" aria-expanded={open} onClick={onToggle}>
           <Icon name="PlayQueue" className="ym-icon-xs" />
           <span>Очередь</span>
-          <span className="ym-muted">{state.index + 1} / {state.queue.length}</span>
+          <span className="ym-muted">{index + 1} / {queue.length}</span>
           <Icon name="ChevronDown" className="ym-icon-xs ym-chevron" />
         </button>
         {open ? <button type="button" className="ym-link-button" onClick={() => player.clearQueue()}>Очистить</button> : null}
       </div>
       {open ? (
         <div className="ym-queue-list">
-          {state.queue.map((track, index) => (
+          {queue.map((track, rowIndex) => (
             <button
               type="button"
-              key={`${track.id}-${index}`}
+              key={`${track.id}-${rowIndex}`}
               className="ym-queue-row"
-              data-active={index === state.index}
+              data-active={rowIndex === index}
               title={`${track.title} — ${track.artists}`}
-              onClick={() => player.playNow(state.queue, index, state.context, state.wave)}
+              onClick={() => player.playNow(queue, rowIndex, context, wave)}
             >
-              <span className="ym-queue-index">{index === state.index ? <Icon name="Volume2" className="ym-icon-xs" /> : index + 1}</span>
+              <span className="ym-queue-index">{rowIndex === index ? <Icon name="Volume2" className="ym-icon-xs" /> : rowIndex + 1}</span>
               <span className="ym-queue-title">{track.title}</span>
             </button>
           ))}
@@ -273,12 +395,12 @@ function Queue({ player, state, open, onToggle }: { player: Player; state: Playe
       ) : null}
     </div>
   );
-}
+});
 
-function PlaylistRow({ playlist, loading, onOpen }: { playlist: PlaylistSummary; loading: boolean; onOpen: () => void }) {
+const PlaylistRow = memo(function PlaylistRow({ playlist, loading, onOpen }: { playlist: PlaylistSummary; loading: boolean; onOpen: (playlist: PlaylistSummary) => void }) {
   return (
     <li>
-      <button type="button" className="ym-playlist-row" onClick={onOpen} disabled={loading}>
+      <button type="button" className="ym-playlist-row" onClick={() => onOpen(playlist)} disabled={loading}>
         <Cover url={playlist.coverUrl} />
         <span className="ym-track-text">
           <span className="ym-track-title">{playlist.title}</span>
@@ -288,14 +410,27 @@ function PlaylistRow({ playlist, loading, onOpen }: { playlist: PlaylistSummary;
       </button>
     </li>
   );
-}
+});
+
+const PlaylistList = memo(function PlaylistList({ playlists, playlistLoading, onOpen }: { playlists: PlaylistSummary[]; playlistLoading: string | null; onOpen: (playlist: PlaylistSummary) => void }) {
+  return (
+    <ul className="ym-list">
+      {playlists.map((playlist) => (
+        <PlaylistRow key={playlist.id} playlist={playlist} loading={playlistLoading === playlist.id} onOpen={onOpen} />
+      ))}
+    </ul>
+  );
+});
 
 type Tab = "search" | "likes" | "playlists" | "wave";
 
 function MusicPanel() {
   const rpc = useRpc<typeof rpcContract>();
+  const navigate = useBbNavigate();
   const player = useMemo(() => getSharedPlayer(), []);
-  const state = useSyncExternalStore(player.subscribe, player.getSnapshot, player.getSnapshot);
+  const currentTrack = useSyncExternalStore(player.subscribe, () => player.getSnapshot().current);
+  const playbackContext = useSyncExternalStore(player.subscribe, () => player.getSnapshot().context);
+  const activeId = currentTrack?.id ?? null;
 
   const [account, setAccount] = useState<AccountInfo | null>(null);
   const [accountError, setAccountError] = useState<string | null>(null);
@@ -321,6 +456,14 @@ function MusicPanel() {
   const [waveLoading, setWaveLoading] = useState(false);
   const [waveError, setWaveError] = useState<string | null>(null);
 
+  const [authFlow, setAuthFlow] = useState<AuthFlow>({ kind: "closed" });
+  const [authRemainingMs, setAuthRemainingMs] = useState(0);
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "manual">("idle");
+  const authAttemptRef = useRef<string | null>(null);
+  const authGenerationRef = useRef(0);
+  const authCodeRef = useRef<HTMLElement | null>(null);
+  const searchCompletedQueryRef = useRef<string | null>(null);
+
   const accountRequests = useRef(new LatestGeneration()).current;
   const likesRequests = useRef(new LatestGeneration()).current;
   const playlistsRequests = useRef(new LatestGeneration()).current;
@@ -329,6 +472,9 @@ function MusicPanel() {
   const likedIdsRef = useRef<Set<string>>(new Set());
   const likedIdsKnownRef = useRef(false);
   const aliveRef = useRef(true);
+  const rpcRef = useRef(rpc);
+  rpcRef.current = rpc;
+  const refreshAccountRef = useRef<() => Promise<void>>(async () => {});
   const accountKey = accountIdentity(account);
   const accountKeyRef = useRef(accountKey);
   accountKeyRef.current = accountKey;
@@ -342,10 +488,39 @@ function MusicPanel() {
       playlistsRequests.invalidate();
       playlistTracksRequests.invalidate();
       waveStartRequests.invalidate();
+      const attemptId = authAttemptRef.current;
+      authAttemptRef.current = null;
+      authGenerationRef.current += 1;
+      if (attemptId) void rpcRef.current.call("auth_cancel", { attemptId }).catch(() => null);
     };
   }, [accountRequests, likesRequests, playlistsRequests, playlistTracksRequests, waveStartRequests]);
 
+  const dismissAuth = useCallback(() => {
+    authAttemptRef.current = null;
+    authGenerationRef.current += 1;
+    setAuthFlow({ kind: "closed" });
+    setAuthRemainingMs(0);
+    setCopyState("idle");
+  }, []);
+
+  const cancelAuth = useCallback(async () => {
+    const attemptId = authAttemptRef.current;
+    dismissAuth();
+    if (!attemptId) return;
+    try {
+      const result = await rpcRef.current.call("auth_cancel", { attemptId });
+      if (!aliveRef.current) return;
+      if (!result.ok) {
+        await refreshAccountRef.current();
+        if (aliveRef.current) setNotice("Вход уже завершён. Аккаунт обновлён.");
+      }
+    } catch {
+      if (aliveRef.current) setNotice("Не удалось отменить вход.");
+    }
+  }, [dismissAuth]);
+
   const clearSearch = useCallback(() => {
+    searchCompletedQueryRef.current = null;
     setQuery("");
     setSearchResults([]);
     setSearchError(null);
@@ -392,6 +567,123 @@ function MusicPanel() {
       setAccountError(messageOf(error));
     }
   }, [accountRequests, clearPrivateData, clearSearch, player, rpc]);
+  refreshAccountRef.current = refreshAccount;
+
+  const startAuth = useCallback(async () => {
+    if (!aliveRef.current) return;
+    const generation = ++authGenerationRef.current;
+    authAttemptRef.current = null;
+    setAuthFlow({ kind: "starting" });
+    setAuthRemainingMs(0);
+    setCopyState("idle");
+    try {
+      const result = await rpcRef.current.call("auth_start", null);
+      if (!aliveRef.current || generation !== authGenerationRef.current) {
+        void rpcRef.current.call("auth_cancel", { attemptId: result.attemptId }).catch(() => null);
+        return;
+      }
+      authAttemptRef.current = result.attemptId;
+      setAuthFlow({ kind: "waiting", attempt: result });
+      setAuthRemainingMs(Math.max(0, result.expiresAt - Date.now()));
+    } catch (error) {
+      if (!aliveRef.current || generation !== authGenerationRef.current) return;
+      setAuthFlow({ kind: "error", message: messageOf(error), retry: "auth" });
+    }
+  }, []);
+
+  const confirmLogout = useCallback(async () => {
+    if (!aliveRef.current) return;
+    const generation = ++authGenerationRef.current;
+    authAttemptRef.current = null;
+    setAuthFlow({ kind: "loggingOut" });
+    setCopyState("idle");
+    try {
+      await rpcRef.current.call("auth_logout", null);
+      if (!aliveRef.current || generation !== authGenerationRef.current) return;
+      setAuthFlow({ kind: "closed" });
+      setAccount(null);
+      await refreshAccountRef.current();
+    } catch (error) {
+      if (!aliveRef.current || generation !== authGenerationRef.current) return;
+      setAuthFlow({ kind: "error", message: messageOf(error), retry: "logout" });
+    }
+  }, []);
+
+  const copyAuthCode = useCallback(async () => {
+    if (authFlow.kind !== "waiting") return;
+    try {
+      await navigator.clipboard.writeText(authFlow.attempt.userCode);
+      setCopyState("copied");
+    } catch {
+      const node = authCodeRef.current;
+      if (node) {
+        const selection = window.getSelection();
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+      }
+      setCopyState("manual");
+    }
+  }, [authFlow]);
+
+  const waitingAttemptId = authFlow.kind === "waiting" ? authFlow.attempt.attemptId : null;
+
+  useEffect(() => {
+    if (!waitingAttemptId || authFlow.kind !== "waiting") return;
+    const { attemptId, intervalMs, expiresAt } = authFlow.attempt;
+    let cancelled = false;
+    let timer: number | undefined;
+    const fail = (message: string) => {
+      if (cancelled) return;
+      const failedAttemptId = authAttemptRef.current;
+      authAttemptRef.current = null;
+      if (failedAttemptId) void rpcRef.current.call("auth_cancel", { attemptId: failedAttemptId }).catch(() => null);
+      setAuthFlow({ kind: "error", message, retry: "auth" });
+      setAuthRemainingMs(0);
+      setCopyState("idle");
+    };
+    const schedule = (delay: number) => {
+      if (cancelled) return;
+      timer = window.setTimeout(() => void poll(), Math.max(1000, delay));
+    };
+    const poll = async () => {
+      if (cancelled || authAttemptRef.current !== attemptId) return;
+      setAuthRemainingMs(Math.max(0, expiresAt - Date.now()));
+      if (Date.now() >= expiresAt) {
+        fail("Срок действия кода истёк. Запустите вход снова.");
+        return;
+      }
+      try {
+        const result = await rpcRef.current.call("auth_poll", { attemptId });
+        if (cancelled || authAttemptRef.current !== attemptId) return;
+        if (result.status === "success") {
+          authAttemptRef.current = null;
+          setAuthFlow({ kind: "closed" });
+          setAuthRemainingMs(0);
+          setCopyState("idle");
+          await refreshAccountRef.current();
+          return;
+        }
+        if (result.status === "pending") {
+          setAuthRemainingMs(Math.max(0, expiresAt - Date.now()));
+          schedule(result.intervalMs ?? intervalMs);
+          return;
+        }
+        if (result.status === "expired") fail("Срок действия кода истёк. Запустите вход снова.");
+        else if (result.status === "denied") fail("Доступ отклонён в Яндексе.");
+        else fail("Вход отменён.");
+      } catch (error) {
+        if (cancelled || authAttemptRef.current !== attemptId) return;
+        fail(messageOf(error));
+      }
+    };
+    schedule(intervalMs);
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [waitingAttemptId]);
 
   const loadLikedIds = useCallback(async () => {
     const key = accountKeyRef.current;
@@ -419,7 +711,7 @@ function MusicPanel() {
     const key = accountKeyRef.current;
     if (!key.startsWith("auth:")) return;
     const epoch = likedIdsCacheEpoch;
-    const metadataIds = likedIdsKnownRef.current ? [...likedIdsRef.current].slice(0, 100) : null;
+    const metadataIds = likedIdsKnownRef.current ? firstLikedIds(likedIdsRef.current, 100) : null;
     const request = likesRequests.begin();
     setLikesError(null);
     try {
@@ -460,6 +752,7 @@ function MusicPanel() {
   }, [refreshAccount]);
 
   useRealtime("settings-changed", () => {
+    dismissAuth();
     accountRequests.invalidate();
     accountKeyRef.current = "loading";
     clearLikedIdsCache();
@@ -498,13 +791,22 @@ function MusicPanel() {
 
   useEffect(() => {
     setWaveLoading(false);
-  }, [state.current?.id]);
+  }, [activeId]);
 
   useEffect(() => {
     const text = query.trim();
     if (!text) {
+      searchCompletedQueryRef.current = null;
       setSearchResults([]);
       setSearchError(null);
+      setSearching(false);
+      return;
+    }
+    if (tab !== "search") {
+      setSearching(false);
+      return;
+    }
+    if (searchCompletedQueryRef.current === text) {
       setSearching(false);
       return;
     }
@@ -515,6 +817,7 @@ function MusicPanel() {
       rpc.call("search", { query: text }).then(
         (result) => {
           if (cancelled) return;
+          searchCompletedQueryRef.current = text;
           setSearchResults(result.tracks);
           setSearching(false);
         },
@@ -529,15 +832,15 @@ function MusicPanel() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [query, rpc]);
+  }, [query, tab, rpc]);
 
-  const toggleLike = async (track: Track) => {
+  const toggleLike = useCallback(async (track: Track) => {
     const key = accountKeyRef.current;
     if (!account?.authenticated || !key.startsWith("auth:")) {
-      setNotice("Нужен OAuth-токен в настройках плагина.");
+      setNotice("Войдите через Яндекс, чтобы ставить лайки.");
       return;
     }
-    const next = !likedIds.has(track.id);
+    const next = !likedIdsRef.current.has(track.id);
     setNotice(null);
     setLikedIds((previous) => {
       const updated = updateLikedIdSet(previous, track.id, next);
@@ -567,9 +870,9 @@ function MusicPanel() {
       });
       setNotice(messageOf(error));
     }
-  };
+  }, [account?.authenticated, rpc]);
 
-  const openPlaylist = async (playlist: PlaylistSummary) => {
+  const openPlaylist = useCallback(async (playlist: PlaylistSummary) => {
     const key = accountKeyRef.current;
     const request = playlistTracksRequests.begin();
     setPlaylistLoading(playlist.id);
@@ -584,12 +887,12 @@ function MusicPanel() {
     } finally {
       if (playlistTracksRequests.isCurrent(request)) setPlaylistLoading(null);
     }
-  };
+  }, [playlistTracksRequests, rpc]);
 
   const startWave = async () => {
     const key = accountKeyRef.current;
     if (!account?.authenticated || !key.startsWith("auth:")) {
-      setWaveError("Нужен OAuth-токен в настройках плагина.");
+      setWaveError("Войдите через Яндекс, чтобы включить Мою волну.");
       return;
     }
     const request = waveStartRequests.begin();
@@ -610,9 +913,68 @@ function MusicPanel() {
   };
 
   const canLike = account?.authenticated === true;
-  const currentLiked = state.current ? likedIds.has(state.current.id) : false;
-  const accountLabel = account === null ? "…" : account.authenticated ? "Аккаунт" : account.hasToken ? "Токен не принят" : "Гость";
-  const accountState = account === null ? "loading" : account.authenticated ? "ok" : account.hasToken ? "error" : "guest";
+  const currentLiked = activeId ? likedIds.has(activeId) : false;
+  const accountState = account === null ? (accountError ? "error" : "loading") : account.authenticated ? "ok" : account.hasToken ? "error" : "guest";
+  const toggleQueue = useCallback(() => setQueueOpen((value) => !value), []);
+
+  if (authFlow.kind !== "closed") {
+    const waiting = authFlow.kind === "waiting" ? authFlow.attempt : null;
+    return (
+      <div className="ym-panel ym-auth-panel" data-ym-plugin="yandex-music">
+        <div className="ym-head">
+          <div className="ym-brand">
+            <YandexMusicLogo className="ym-brand-logo" />
+            <span>Яндекс Музыка</span>
+          </div>
+        </div>
+        <div className="ym-auth">
+          {authFlow.kind === "starting" ? <p className="ym-muted ym-state">Получаем код для входа…</p> : null}
+          {waiting ? (
+            <>
+              <strong className="ym-auth-title">Вход в Яндекс Музыку</strong>
+              <p className="ym-auth-text">Откройте страницу Яндекса и введите код:</p>
+              <div className="ym-device-row">
+                <code ref={authCodeRef} className="ym-device-code">{waiting.userCode}</code>
+                <button type="button" className="ym-button ym-copy-button" onClick={() => void copyAuthCode()}>
+                  {copyState === "copied" ? "Скопировано" : "Копировать"}
+                </button>
+              </div>
+              {copyState === "manual" ? <p className="ym-auth-hint">Код выделен — скопируйте вручную.</p> : null}
+              <p className="ym-auth-timer">Ожидаем подтверждение… Код действует ещё ~{formatTime(Math.ceil(authRemainingMs / 1000))}</p>
+              <button type="button" className="ym-button ym-button-primary" onClick={() => navigate.openUrl(DEVICE_URL)}>Открыть Яндекс</button>
+              <p className="ym-auth-note">На стороне Яндекса вход может отображаться как «Яндекс Музыка» для Android.</p>
+              <div className="ym-auth-actions">
+                <button type="button" className="ym-link-button" onClick={() => { void cancelAuth(); navigate.experimental_toSettings(); }}>Настройки</button>
+                <button type="button" className="ym-button" onClick={() => void cancelAuth()}>Отмена</button>
+              </div>
+            </>
+          ) : null}
+          {authFlow.kind === "logout" || authFlow.kind === "loggingOut" ? (
+            <>
+              <strong className="ym-auth-title">Выйти из аккаунта?</strong>
+              <p className="ym-auth-text">Устройство отключится от плеера bb. В браузере вы останетесь в аккаунте Яндекса — для возврата в bb понадобится новый код.</p>
+              <div className="ym-auth-actions">
+                <button type="button" className="ym-button" onClick={() => setAuthFlow({ kind: "closed" })} disabled={authFlow.kind === "loggingOut"}>Отмена</button>
+                <button type="button" className="ym-button ym-button-primary ym-logout-confirm" onClick={() => void confirmLogout()} disabled={authFlow.kind === "loggingOut"}>
+                  {authFlow.kind === "loggingOut" ? "Выходим…" : "Выйти"}
+                </button>
+              </div>
+            </>
+          ) : null}
+          {authFlow.kind === "error" ? (
+            <>
+              <p className="ym-error" role="alert">{authFlow.message}</p>
+              <div className="ym-auth-actions">
+                <button type="button" className="ym-button ym-button-primary" onClick={() => { if (authFlow.retry === "auth") void startAuth(); else void confirmLogout(); }}>Повторить</button>
+                <button type="button" className="ym-button" onClick={() => void cancelAuth()}>Отмена</button>
+              </div>
+              <button type="button" className="ym-link-button" onClick={() => { void cancelAuth(); navigate.experimental_toSettings(); }}>Настройки</button>
+            </>
+          ) : null}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="ym-panel" data-ym-plugin="yandex-music">
@@ -621,22 +983,31 @@ function MusicPanel() {
           <YandexMusicLogo className="ym-brand-logo" />
           <span>Яндекс Музыка</span>
         </div>
-        <span className="ym-account" data-state={accountState} title={account?.error ?? undefined}>{accountLabel}</span>
+        {account?.authenticated ? (
+          <div className="ym-head-actions">
+            <span className="ym-account" data-state="ok">Аккаунт</span>
+            <button type="button" className="ym-logout-link" onClick={() => setAuthFlow({ kind: "logout" })}>Выйти</button>
+          </div>
+        ) : account === null && !accountError ? (
+          <span className="ym-account" data-state="loading">…</span>
+        ) : (
+          <button
+            type="button"
+            className="ym-login-button"
+            data-state={accountState}
+            title="Войти через Яндекс"
+            onClick={() => void startAuth()}
+          >
+            {account?.hasToken ? "Войти снова" : "Войти"}
+          </button>
+        )}
       </div>
       {accountError ? <p className="ym-error" role="alert">{accountError}</p> : null}
       {account?.error ? <p className="ym-error" role="alert">{account.error}</p> : null}
       {notice ? <p className="ym-error" role="alert">{notice}</p> : null}
 
-      <NowPlaying
-        player={player}
-        state={state}
-        liked={currentLiked}
-        canLike={canLike}
-        onToggleLike={() => {
-          if (state.current) void toggleLike(state.current);
-        }}
-      />
-      <Queue player={player} state={state} open={queueOpen} onToggle={() => setQueueOpen((value) => !value)} />
+      <NowPlaying player={player} liked={currentLiked} canLike={canLike} onToggleLike={toggleLike} />
+      <Queue player={player} open={queueOpen} onToggle={toggleQueue} />
 
       <div className="ym-tabs" role="tablist" aria-label="Разделы Яндекс Музыки">
         {([
@@ -684,19 +1055,15 @@ function MusicPanel() {
               <p className="ym-muted ym-state">{query.trim() ? "Ничего не найдено." : "Найдите трек и слушайте превью прямо в BB."}</p>
             ) : null}
             {searchResults.length > 0 ? (
-              <ul className="ym-list">
-                {searchResults.map((track, index) => (
-                  <TrackRow
-                    key={track.id}
-                    track={track}
-                    active={state.current?.id === track.id}
-                    liked={likedIds.has(track.id)}
-                    canLike={canLike}
-                    onPlay={() => player.playNow(searchResults, index, "search")}
-                    onToggleLike={() => void toggleLike(track)}
-                  />
-                ))}
-              </ul>
+              <TrackList
+                player={player}
+                tracks={searchResults}
+                context="search"
+                activeId={activeId}
+                likedIds={likedIds}
+                canLike={canLike}
+                onToggleLike={toggleLike}
+              />
             ) : null}
           </div>
         ) : null}
@@ -704,7 +1071,7 @@ function MusicPanel() {
         {tab === "likes" ? (
           <div>
             {!canLike ? (
-              <p className="ym-muted ym-state">Лайки доступны с OAuth-токеном в настройках плагина.</p>
+              <p className="ym-muted ym-state">Войдите через Яндекс, чтобы видеть любимые треки.</p>
             ) : likesError ? (
               <div className="ym-state">
                 <p className="ym-error" role="alert">{likesError}</p>
@@ -715,19 +1082,16 @@ function MusicPanel() {
             ) : likedTracks.length === 0 ? (
               <p className="ym-muted ym-state">Пока нет любимых треков. Добавьте их сердечком.</p>
             ) : (
-              <ul className="ym-list">
-                {likedTracks.map((track, index) => (
-                  <TrackRow
-                    key={track.id}
-                    track={track}
-                    active={state.current?.id === track.id}
-                    liked
-                    canLike
-                    onPlay={() => player.playNow(likedTracks, index, "likes")}
-                    onToggleLike={() => void toggleLike(track)}
-                  />
-                ))}
-              </ul>
+              <TrackList
+                player={player}
+                tracks={likedTracks}
+                context="likes"
+                activeId={activeId}
+                likedIds={likedIds}
+                likedAll
+                canLike
+                onToggleLike={toggleLike}
+              />
             )}
           </div>
         ) : null}
@@ -735,7 +1099,7 @@ function MusicPanel() {
         {tab === "playlists" ? (
           <div>
             {!canLike ? (
-              <p className="ym-muted ym-state">Плейлисты доступны с OAuth-токеном в настройках плагина.</p>
+              <p className="ym-muted ym-state">Войдите через Яндекс, чтобы открыть плейлисты.</p>
             ) : selectedPlaylist ? (
               <div>
                 <div className="ym-subhead">
@@ -747,19 +1111,15 @@ function MusicPanel() {
                 {selectedPlaylist.tracks.length === 0 ? (
                   <p className="ym-muted ym-state">В плейлисте нет доступных треков.</p>
                 ) : (
-                  <ul className="ym-list">
-                    {selectedPlaylist.tracks.map((track, index) => (
-                      <TrackRow
-                        key={track.id}
-                        track={track}
-                        active={state.current?.id === track.id}
-                        liked={likedIds.has(track.id)}
-                        canLike
-                        onPlay={() => player.playNow(selectedPlaylist.tracks, index, "playlist")}
-                        onToggleLike={() => void toggleLike(track)}
-                      />
-                    ))}
-                  </ul>
+                  <TrackList
+                    player={player}
+                    tracks={selectedPlaylist.tracks}
+                    context="playlist"
+                    activeId={activeId}
+                    likedIds={likedIds}
+                    canLike
+                    onToggleLike={toggleLike}
+                  />
                 )}
               </div>
             ) : playlistsError ? (
@@ -772,16 +1132,7 @@ function MusicPanel() {
             ) : playlists.length === 0 ? (
               <p className="ym-muted ym-state">Плейлистов пока нет.</p>
             ) : (
-              <ul className="ym-list">
-                {playlists.map((playlist) => (
-                  <PlaylistRow
-                    key={playlist.id}
-                    playlist={playlist}
-                    loading={playlistLoading === playlist.id}
-                    onOpen={() => void openPlaylist(playlist)}
-                  />
-                ))}
-              </ul>
+              <PlaylistList playlists={playlists} playlistLoading={playlistLoading} onOpen={openPlaylist} />
             )}
           </div>
         ) : null}
@@ -790,14 +1141,14 @@ function MusicPanel() {
           <div className="ym-wave">
             <p className="ym-wave-text">Персональная волна под ваш вкус. Трек за треком, без ручного выбора.</p>
             {!canLike ? (
-              <p className="ym-muted ym-state">Моя волна доступна с OAuth-токеном в настройках плагина.</p>
+              <p className="ym-muted ym-state">Войдите через Яндекс, чтобы включить Мою волну.</p>
             ) : (
               <button type="button" className="ym-button ym-button-primary" disabled={waveLoading} onClick={() => void startWave()}>
                 <Icon name={waveLoading ? "LoaderCircle" : "Radio"} className="ym-icon-sm" />
-                <span>{waveLoading ? "Запускаем…" : state.context === "wave" ? "Новая волна" : "Включить Мою волну"}</span>
+                <span>{waveLoading ? "Запускаем…" : playbackContext === "wave" ? "Новая волна" : "Включить Мою волну"}</span>
               </button>
             )}
-            {state.context === "wave" && state.current ? <p className="ym-muted ym-state">Волна играет: {state.current.title}</p> : null}
+            {playbackContext === "wave" && currentTrack ? <p className="ym-muted ym-state">Волна играет: {currentTrack.title}</p> : null}
             {waveError ? <p className="ym-error" role="alert">{waveError}</p> : null}
           </div>
         ) : null}

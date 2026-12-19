@@ -478,6 +478,90 @@ test("audio is created lazily on first playback and reused after detach", async 
   assert.match(audio.src, /\/get-mp3\/b$/);
 });
 
+test("single track switch clears and loads the audio source once", async () => {
+  const audio = new FakeAudio();
+  const player = new Player({ createAudio: () => audio, transport: { resolveStream: async (id) => stream(id) } });
+  player.attachAudio();
+  player.playNow([track("a"), track("b")], 0);
+  await flush();
+  assert.equal(audio.loadCalls, 1);
+  const removalsBefore = audio.removeAttributeCalls;
+  await player.next();
+  await flush();
+  assert.equal(player.getSnapshot().current?.id, "b");
+  assert.equal(audio.removeAttributeCalls, removalsBefore + 1);
+  assert.equal(audio.pauseCalls, 1);
+  assert.equal(audio.loadCalls, 3);
+});
+
+test("synchronous resolveStream throw clears loading and can retry", async () => {
+  const audio = new FakeAudio();
+  let resolveCalls = 0;
+  const player = new Player({
+    createAudio: () => audio,
+    transport: {
+      resolveStream: () => {
+        resolveCalls += 1;
+        throw new Error("sync fail");
+      },
+    },
+  });
+  player.attachAudio();
+  player.playNow([track("a")], 0);
+  await flush();
+  assert.equal(player.getSnapshot().isLoading, false);
+  assert.equal(player.getSnapshot().error, "sync fail");
+  player.play();
+  await flush();
+  assert.equal(resolveCalls, 2);
+  assert.equal(player.getSnapshot().isLoading, false);
+});
+
+test("rapid play calls deduplicate the pending stream request", async () => {
+  const audio = new FakeAudio();
+  const pending = deferred<StreamInfo>();
+  let resolveCalls = 0;
+  const player = new Player({
+    createAudio: () => audio,
+    transport: {
+      resolveStream: () => {
+        resolveCalls += 1;
+        return pending.promise;
+      },
+    },
+  });
+  player.attachAudio();
+  player.playNow([track("a")], 0);
+  player.play();
+  player.play();
+  player.play();
+  assert.equal(resolveCalls, 1);
+  pending.resolve(stream("a"));
+  await flush();
+  assert.equal(audio.playCalls, 1);
+  assert.equal(player.getSnapshot().isPlaying, true);
+  assert.match(audio.src, /\/get-mp3\/a$/);
+});
+
+test("volume changes notify only volume subscribers and keep main snapshot stable", () => {
+  const audio = new FakeAudio();
+  const player = new Player({ createAudio: () => audio, transport: { resolveStream: async (id) => stream(id) } });
+  let mainCalls = 0;
+  let volumeCalls = 0;
+  const stateRef = player.getSnapshot();
+  const unsubscribeMain = player.subscribe(() => mainCalls += 1);
+  const unsubscribeVolume = player.subscribeVolume(() => volumeCalls += 1);
+  player.setVolume(0.5);
+  player.setVolume(0.5);
+  player.toggleMute();
+  assert.equal(mainCalls, 0);
+  assert.equal(volumeCalls, 2);
+  assert.equal(player.getSnapshot(), stateRef);
+  assert.deepEqual(player.getVolumeSnapshot(), { volume: 0.5, muted: true });
+  unsubscribeMain();
+  unsubscribeVolume();
+});
+
 test("time updates only notify progress subscribers and quantize to seconds", async () => {
   const audio = new FakeAudio();
   const player = new Player({ createAudio: () => audio, transport: { resolveStream: async (id) => stream(id) } });

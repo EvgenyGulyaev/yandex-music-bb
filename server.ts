@@ -1,5 +1,6 @@
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { DeviceAuth } from "./device-auth.ts";
 import { YandexService, toPublicError } from "./yandex.ts";
 
 const trackSchema = z.object({
@@ -44,10 +45,37 @@ const waveBatchSchema = z.object({
 
 const feedbackTypeSchema = z.enum(["radioStarted", "trackStarted", "trackFinished", "skip"]);
 
+const authAttemptSchema = z.object({ attemptId: z.string().min(1).max(200) });
+const authStatusSchema = z.enum(["pending", "success", "expired", "denied", "cancelled"]);
+
 export const rpcContract = defineRpcContract({
   account: {
     input: z.null(),
     output: accountSchema,
+  },
+  auth_start: {
+    input: z.null(),
+    output: z.object({
+      attemptId: z.string(),
+      userCode: z.string(),
+      expiresAt: z.number(),
+      intervalMs: z.number(),
+    }),
+  },
+  auth_poll: {
+    input: authAttemptSchema,
+    output: z.object({
+      status: authStatusSchema,
+      intervalMs: z.number(),
+    }),
+  },
+  auth_cancel: {
+    input: authAttemptSchema,
+    output: z.object({ ok: z.boolean() }),
+  },
+  auth_logout: {
+    input: z.null(),
+    output: z.object({ ok: z.boolean() }),
   },
   search: {
     input: z.object({ query: z.string().max(200) }),
@@ -128,13 +156,30 @@ export default function plugin(bb: BbPluginApi) {
     },
   });
 
+  let ownTokenWrite = false;
+  const deviceAuth = new DeviceAuth({
+    setToken: async (token) => {
+      ownTokenWrite = true;
+      try {
+        await settings.experimental_set({ token });
+      } finally {
+        ownTokenWrite = false;
+      }
+    },
+  });
+
   settings.onChange(() => {
     yandex.resetAuthorizedClient();
     bb.realtime.publish("settings-changed", {});
+    if (!ownTokenWrite) deviceAuth.invalidate();
   });
 
   bb.rpc.register(rpcContract, {
     account: () => safe(() => yandex.account()),
+    auth_start: () => safe(() => deviceAuth.start()),
+    auth_poll: ({ attemptId }) => safe(() => deviceAuth.poll(attemptId)),
+    auth_cancel: ({ attemptId }) => safe(async () => ({ ok: await deviceAuth.cancel(attemptId) })),
+    auth_logout: () => safe(async () => ({ ok: await deviceAuth.logout() })),
     search: ({ query }) => safe(async () => ({ tracks: await yandex.search(query) })),
     liked_ids: () => safe(async () => ({ ids: await yandex.likedIds() })),
     liked_tracks: (input) => safe(async () => {
@@ -159,6 +204,7 @@ export default function plugin(bb: BbPluginApi) {
   });
 
   bb.onDispose(() => {
+    deviceAuth.dispose();
     bb.log.info("Yandex Music disposed");
   });
 }

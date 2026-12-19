@@ -40,13 +40,16 @@ export interface PlayerSnapshot {
   error: string | null;
   currentTime: number;
   duration: number;
-  volume: number;
-  muted: boolean;
 }
 
 export interface PlayerProgress {
   currentTime: number;
   duration: number;
+}
+
+export interface PlayerVolume {
+  volume: number;
+  muted: boolean;
 }
 
 export interface PlayerOptions {
@@ -70,8 +73,6 @@ const initialState: PlayerSnapshot = {
   error: null,
   currentTime: 0,
   duration: 0,
-  volume: 1,
-  muted: false,
 };
 
 function messageOf(error: unknown): string {
@@ -99,8 +100,11 @@ export class Player {
   private progressSnapshot: PlayerProgress = { currentTime: 0, duration: 0 };
   private progressCurrentTime = 0;
   private progressDuration = 0;
+  private volumeState: PlayerVolume = { volume: 1, muted: false };
   private readonly listeners = new Set<() => void>();
   private readonly progressListeners = new Set<() => void>();
+  private readonly volumeListeners = new Set<() => void>();
+  private pendingStream: { trackId: string; promise: Promise<StreamInfo> } | null = null;
   private readonly createAudio: () => AudioElementLike;
   private transport?: PlayerTransport;
   private audio: AudioElementLike | null = null;
@@ -142,6 +146,13 @@ export class Player {
     }
     return this.progressSnapshot;
   };
+
+  readonly subscribeVolume = (listener: () => void): (() => void) => {
+    this.volumeListeners.add(listener);
+    return () => this.volumeListeners.delete(listener);
+  };
+
+  readonly getVolumeSnapshot = (): PlayerVolume => this.volumeState;
 
   setTransport(transport: PlayerTransport): void {
     this.transport = transport;
@@ -207,9 +218,11 @@ export class Player {
   private stopSource(): void {
     this.loadGeneration += 1;
     this.startedFeedbackGeneration = -1;
+    this.pendingStream = null;
+    const hadSource = this.sourceTrackId !== null || this.sourceUrl !== null;
     this.sourceTrackId = null;
     this.sourceUrl = null;
-    if (this.audio) {
+    if (this.audio && hadSource) {
       this.audio.pause();
       this.audio.removeAttribute("src");
       this.audio.load();
@@ -291,8 +304,8 @@ export class Player {
     if (this.boundAudio === audio) return;
     if (this.boundAudio) this.unbindAudio(this.boundAudio);
     this.boundAudio = audio;
-    audio.volume = this.state.volume;
-    audio.muted = this.state.muted;
+    audio.volume = this.volumeState.volume;
+    audio.muted = this.volumeState.muted;
     audio.addEventListener("timeupdate", this.onTimeUpdate);
     audio.addEventListener("durationchange", this.onDurationChange);
     audio.addEventListener("loadedmetadata", this.onDurationChange);
@@ -365,7 +378,6 @@ export class Player {
     const current = queue[queueIndex]!;
     this.selectionGeneration += 1;
     this.invalidateQueueWork();
-    this.stopSource();
     this.retryCount = 0;
     this.setState({
       queue,
@@ -418,7 +430,6 @@ export class Player {
     const track = this.state.queue[index];
     if (!track) return;
     this.selectionGeneration += 1;
-    this.stopSource();
     this.retryCount = 0;
     this.setState({
       index,
@@ -434,18 +445,23 @@ export class Player {
   }
 
   private async loadCurrent(): Promise<void> {
+    const track = this.state.current;
+    if (!track) return;
+    if (this.pendingStream?.trackId === track.id) return;
     this.stopSource();
     const generation = this.loadGeneration;
-    const track = this.state.current;
     const transport = this.transport;
-    if (!track) return;
     if (!transport) {
       this.setState({ isLoading: false, error: "Плеер ещё не готов. Попробуйте ещё раз." });
       return;
     }
     this.setState({ isLoading: true, error: null });
+    let promise: Promise<StreamInfo> | null = null;
     try {
-      const stream = await transport.resolveStream(track.id);
+      promise = transport.resolveStream(track.id);
+      this.pendingStream = { trackId: track.id, promise };
+      const stream = await promise;
+      if (this.pendingStream?.promise === promise) this.pendingStream = null;
       if (generation !== this.loadGeneration || this.state.current?.id !== track.id || !this.attached) return;
       const audio = this.ensureAudio();
       if (!audio) return;
@@ -469,6 +485,7 @@ export class Player {
         );
       }
     } catch (error) {
+      if (promise && this.pendingStream?.promise === promise) this.pendingStream = null;
       if (generation !== this.loadGeneration || this.state.current?.id !== track.id) return;
       this.setState({ isPlaying: false, isLoading: false, error: messageOf(error) });
     }
@@ -589,14 +606,17 @@ export class Player {
 
   setVolume(volume: number): void {
     const value = Math.max(0, Math.min(1, volume));
+    if (value === this.volumeState.volume) return;
     if (this.audio) this.audio.volume = value;
-    this.setState({ volume: value });
+    this.volumeState = { ...this.volumeState, volume: value };
+    for (const listener of this.volumeListeners) listener();
   }
 
   toggleMute(): void {
-    const muted = !this.state.muted;
+    const muted = !this.volumeState.muted;
     if (this.audio) this.audio.muted = muted;
-    this.setState({ muted });
+    this.volumeState = { ...this.volumeState, muted };
+    for (const listener of this.volumeListeners) listener();
   }
 }
 
