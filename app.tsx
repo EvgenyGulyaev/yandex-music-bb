@@ -2,7 +2,8 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExterna
 import { definePluginApp, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "./server.ts";
 import type { AccountInfo, PlaylistSummary, Track } from "./types.ts";
-import { getSharedPlayer, type Player } from "./player.ts";
+import { getSharedPlayer, type Player, type RepeatMode } from "./player.ts";
+import { EQ_FREQUENCIES, type EqPreset } from "./equalizer.ts";
 import { accountIdentity, LatestGeneration } from "./latest.ts";
 import { Icon, YandexMusicLogo } from "@/components/ui/icon";
 import "./app.css";
@@ -218,6 +219,111 @@ const TrackList = memo(function TrackList({
   );
 });
 
+function RepeatButton({ player, repeat }: { player: Player; repeat: RepeatMode }) {
+  const title = repeat === "one" ? "Повтор текущего трека" : repeat === "all" ? "Повтор всех треков" : "Повтор выключен";
+  return (
+    <button
+      type="button"
+      className="ym-icon-button ym-repeat-button"
+      data-active={repeat !== "off"}
+      aria-label={title}
+      aria-pressed={repeat !== "off"}
+      title={title}
+      onClick={() => player.cycleRepeat()}
+    >
+      <Icon name={repeat === "one" ? "repeat_one_xs" : "repeat_xs"} className="ym-icon-sm" />
+    </button>
+  );
+}
+
+function EqButton({ player, open, onToggle }: { player: Player; open: boolean; onToggle: () => void }) {
+  const eq = useSyncExternalStore(player.subscribeEq, player.getEqSnapshot, player.getEqSnapshot);
+  const title = eq.enabled ? "Эквалайзер включён" : "Эквалайзер";
+  return (
+    <button
+      type="button"
+      className="ym-icon-button ym-eq-button"
+      data-active={eq.enabled}
+      aria-label={title}
+      aria-expanded={open}
+      aria-controls="ym-eq-panel"
+      title={title}
+      onClick={onToggle}
+    >
+      <Icon name="SlidersVertical" className="ym-icon-sm" />
+    </button>
+  );
+}
+
+const EQ_PRESETS_UI: Array<{ id: Exclude<EqPreset, "manual">; label: string }> = [
+  { id: "flat", label: "Ровно" },
+  { id: "bass", label: "Бас" },
+  { id: "vocal", label: "Вокал" },
+];
+
+function formatEqDb(value: number): string {
+  const normalized = Math.abs(value) < 0.05 ? 0 : value;
+  return `${normalized > 0 ? "+" : ""}${Number.isInteger(normalized) ? normalized : normalized.toFixed(1)}`;
+}
+
+function EqPanel({ player }: { player: Player }) {
+  const eq = useSyncExternalStore(player.subscribeEq, player.getEqSnapshot, player.getEqSnapshot);
+  return (
+    <div className="ym-eq" id="ym-eq-panel" role="region" aria-label="Эквалайзер">
+      <div className="ym-eq-head">
+        <span className="ym-eq-title">Эквалайзер</span>
+        <button
+          type="button"
+          className="ym-eq-switch"
+          role="switch"
+          aria-checked={eq.enabled}
+          aria-label="Включить эквалайзер"
+          data-active={eq.enabled}
+          onClick={() => player.setEqEnabled(!eq.enabled)}
+        >
+          {eq.enabled ? "Вкл" : "Выкл"}
+        </button>
+      </div>
+      <div className="ym-eq-presets" role="group" aria-label="Пресеты эквалайзера">
+        {EQ_PRESETS_UI.map((preset) => (
+          <button
+            key={preset.id}
+            type="button"
+            className="ym-eq-preset"
+            data-active={eq.preset === preset.id}
+            aria-pressed={eq.preset === preset.id}
+            onClick={() => player.setEqPreset(preset.id)}
+          >
+            {preset.label}
+          </button>
+        ))}
+        <span className="ym-eq-preset ym-eq-manual" data-active={eq.preset === "manual"}>Ручной</span>
+      </div>
+      <div className="ym-eq-bands">
+        {EQ_FREQUENCIES.map((frequency, index) => {
+          const value = eq.bands[index] ?? 0;
+          return (
+            <label key={frequency} className="ym-eq-band">
+              <span className="ym-eq-freq">{frequency >= 1000 ? `${frequency / 1000}k` : frequency}</span>
+              <input
+                className="ym-range ym-eq-range"
+                type="range"
+                min={-6}
+                max={6}
+                step={0.5}
+                value={value}
+                aria-label={`Полоса ${frequency} Гц`}
+                onChange={(event) => player.setEqBand(index, Number(event.target.value))}
+              />
+              <span className="ym-eq-value">{formatEqDb(value)}</span>
+            </label>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 function NowPlaying({ player, liked, canLike, onToggleLike }: {
   player: Player;
   liked: boolean;
@@ -225,6 +331,7 @@ function NowPlaying({ player, liked, canLike, onToggleLike }: {
   onToggleLike: (track: Track) => void;
 }) {
   const state = useSyncExternalStore(player.subscribe, player.getSnapshot, player.getSnapshot);
+  const [eqOpen, setEqOpen] = useState(false);
   const track = state.current;
   if (!track) {
     return (
@@ -250,7 +357,6 @@ function NowPlaying({ player, liked, canLike, onToggleLike }: {
           </div>
           <div className="ym-now-subline">
             <span className="ym-now-artist" title={track.artists}>{track.artists}</span>
-            <span className="ym-badge" data-live={!state.isPreview}>{state.isLoading ? "Загрузка…" : state.isPreview ? "Превью 30 с" : "Полный трек"}</span>
           </div>
         </div>
       </div>
@@ -263,18 +369,21 @@ function NowPlaying({ player, liked, canLike, onToggleLike }: {
         <button
           type="button"
           className="ym-play-button"
-          aria-label={state.isPlaying ? "Пауза" : "Играть"}
-          title={state.isPlaying ? "Пауза" : "Играть"}
+          aria-label={state.isLoading ? "Загрузка…" : state.isPlaying ? "Пауза" : "Играть"}
+          title={state.isLoading ? "Загрузка…" : state.isPlaying ? "Пауза" : "Играть"}
           onClick={() => player.toggle()}
         >
-          <Icon name={state.isPlaying ? "Pause" : "Play"} className="ym-icon-md" />
+          <Icon name={state.isLoading ? "LoaderCircle" : state.isPlaying ? "Pause" : "Play"} className="ym-icon-md" />
         </button>
         <button type="button" className="ym-icon-button" aria-label="Следующий трек" title="Следующий" onClick={() => void player.next()}>
           <Icon name="SkipForward" className="ym-icon-md" />
         </button>
+        <RepeatButton player={player} repeat={state.repeat} />
+        <EqButton player={player} open={eqOpen} onToggle={() => setEqOpen((value) => !value)} />
         <span className="ym-controls-spacer" />
         <VolumeControls player={player} />
       </div>
+      {eqOpen ? <EqPanel player={player} /> : null}
     </div>
   );
 }
@@ -1051,8 +1160,8 @@ function MusicPanel() {
             </label>
             {searching ? <p className="ym-muted ym-state">Ищем…</p> : null}
             {searchError ? <p className="ym-error" role="alert">{searchError}</p> : null}
-            {!searching && !searchError && searchResults.length === 0 ? (
-              <p className="ym-muted ym-state">{query.trim() ? "Ничего не найдено." : "Найдите трек и слушайте превью прямо в BB."}</p>
+            {!searching && !searchError && searchResults.length === 0 && query.trim() ? (
+              <p className="ym-muted ym-state">Ничего не найдено.</p>
             ) : null}
             {searchResults.length > 0 ? (
               <TrackList

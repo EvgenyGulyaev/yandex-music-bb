@@ -1,4 +1,5 @@
 import type { StreamInfo, Track, WaveBatch, WaveFeedback } from "./types.ts";
+import { clampEqDb, EQ_FREQUENCIES, Equalizer, presetBands, type EqPreset, type EqSnapshot, type EqualizerLike } from "./equalizer.ts";
 
 export interface AudioElementLike {
   src: string;
@@ -28,12 +29,15 @@ export interface WavePlaybackState {
   batchId: string | null;
 }
 
+export type RepeatMode = "off" | "all" | "one";
+
 export interface PlayerSnapshot {
   queue: Track[];
   index: number;
   current: Track | null;
   context: PlaybackContext;
   wave: WavePlaybackState | null;
+  repeat: RepeatMode;
   isPlaying: boolean;
   isLoading: boolean;
   isPreview: boolean;
@@ -54,6 +58,7 @@ export interface PlayerVolume {
 
 export interface PlayerOptions {
   createAudio?: () => AudioElementLike;
+  createEqualizer?: () => EqualizerLike;
   transport?: PlayerTransport;
   now?: () => number;
 }
@@ -67,6 +72,7 @@ const initialState: PlayerSnapshot = {
   current: null,
   context: null,
   wave: null,
+  repeat: "off",
   isPlaying: false,
   isLoading: false,
   isPreview: false,
@@ -104,8 +110,12 @@ export class Player {
   private readonly listeners = new Set<() => void>();
   private readonly progressListeners = new Set<() => void>();
   private readonly volumeListeners = new Set<() => void>();
+  private readonly eqListeners = new Set<() => void>();
+  private eqSnapshot: EqSnapshot = { enabled: false, preset: "flat", bands: [0, 0, 0, 0, 0] };
   private pendingStream: { trackId: string; promise: Promise<StreamInfo> } | null = null;
   private readonly createAudio: () => AudioElementLike;
+  private readonly createEqualizer: () => EqualizerLike;
+  private equalizer: EqualizerLike | null = null;
   private transport?: PlayerTransport;
   private audio: AudioElementLike | null = null;
   private boundAudio: AudioElementLike | null = null;
@@ -118,10 +128,19 @@ export class Player {
   private loadingMore = false;
   private sourceTrackId: string | null = null;
   private sourceUrl: string | null = null;
+  private sourceRegularUrl: string | null = null;
+  private sourceEqUrl: string | null = null;
+  private sourceUsingEq = false;
+  private audioBoundToEq = false;
+  private eqFallbackTrackId: string | null = null;
+  private sourceGeneration = 0;
+  private playGeneration = 0;
+  private playIntent = false;
   private startedFeedbackGeneration = -1;
 
   constructor(options: PlayerOptions = {}) {
     this.createAudio = options.createAudio ?? browserAudio;
+    this.createEqualizer = options.createEqualizer ?? (() => new Equalizer());
     this.transport = options.transport;
     this.state = { ...initialState };
   }
@@ -153,6 +172,220 @@ export class Player {
   };
 
   readonly getVolumeSnapshot = (): PlayerVolume => this.volumeState;
+
+  readonly subscribeEq = (listener: () => void): (() => void) => {
+    this.eqListeners.add(listener);
+    return () => this.eqListeners.delete(listener);
+  };
+
+  readonly getEqSnapshot = (): EqSnapshot => this.eqSnapshot;
+
+  cycleRepeat(): void {
+    const current = this.state.repeat;
+    let next: RepeatMode;
+    if (this.state.context === "wave") {
+      next = current === "one" ? "off" : "one";
+    } else {
+      next = current === "off" ? "all" : current === "all" ? "one" : "off";
+    }
+    this.setState({ repeat: next });
+  }
+
+  setEqEnabled(enabled: boolean): void {
+    if (enabled === this.eqSnapshot.enabled) return;
+    if (!enabled) {
+      this.eqSnapshot = { ...this.eqSnapshot, enabled: false };
+      this.emitEq();
+      this.disableEqSource();
+      return;
+    }
+    const audio = this.audio;
+    const track = this.state.current;
+    const hasSource = Boolean(audio && track && this.isCurrentSource());
+    const eqUrl = this.sourceEqUrl;
+    if (hasSource && !eqUrl) {
+      this.equalizer?.setPaused(true);
+      return;
+    }
+    const equalizer = this.ensureEqualizer();
+    equalizer.setBands(this.eqSnapshot.bands);
+    if (!equalizer.ensureGraph()) {
+      equalizer.dispose();
+      this.equalizer = null;
+      return;
+    }
+    if (hasSource && audio) {
+      if (track && this.eqFallbackTrackId === track.id) {
+        this.eqFallbackTrackId = null;
+        this.retryCount = 0;
+      }
+      if (!equalizer.attach(audio as unknown as HTMLMediaElement)) {
+        equalizer.dispose();
+        this.equalizer = null;
+        return;
+      }
+      this.audioBoundToEq = true;
+    }
+    this.eqSnapshot = { ...this.eqSnapshot, enabled: true };
+    this.emitEq();
+    if (hasSource && audio && eqUrl) {
+      if (this.sourceUsingEq && this.sourceUrl === eqUrl) {
+        equalizer.setPaused(audio.paused);
+      } else {
+        this.switchSourceUrl(audio, eqUrl, true);
+      }
+    } else {
+      equalizer.setPaused(true);
+    }
+  }
+
+  setEqPreset(preset: EqPreset): void {
+    if (preset === this.eqSnapshot.preset) return;
+    const bands = preset === "manual" ? this.eqSnapshot.bands : presetBands(preset);
+    this.eqSnapshot = { ...this.eqSnapshot, preset, bands };
+    this.emitEq();
+    this.equalizer?.setBands(bands);
+  }
+
+  setEqBand(index: number, db: number): void {
+    if (index < 0 || index >= EQ_FREQUENCIES.length) return;
+    const value = clampEqDb(db);
+    if (this.eqSnapshot.bands[index] === value && this.eqSnapshot.preset === "manual") return;
+    const bands = [...this.eqSnapshot.bands];
+    bands[index] = value;
+    this.eqSnapshot = { ...this.eqSnapshot, preset: "manual", bands };
+    this.emitEq();
+    this.equalizer?.setBands(bands);
+  }
+
+  private emitEq(): void {
+    for (const listener of this.eqListeners) listener();
+  }
+
+  private ensureEqualizer(): EqualizerLike {
+    if (!this.equalizer) this.equalizer = this.createEqualizer();
+    return this.equalizer;
+  }
+
+  private disableEqState(): void {
+    if (!this.eqSnapshot.enabled) return;
+    this.eqSnapshot = { ...this.eqSnapshot, enabled: false };
+    this.emitEq();
+  }
+
+  private disableEqSource(): void {
+    const audio = this.audio;
+    const regularUrl = this.sourceRegularUrl ?? this.sourceUrl;
+    if (audio && this.isCurrentSource() && this.audioBoundToEq && regularUrl) {
+      this.replaceAudioWithRegular(audio, regularUrl);
+      return;
+    }
+    this.equalizer?.dispose();
+    this.equalizer = null;
+    this.audioBoundToEq = false;
+  }
+
+  private swapToCleanAudio(): AudioElementLike | null {
+    const oldAudio = this.audio;
+    if (oldAudio) {
+      this.unbindAudio(oldAudio);
+      oldAudio.pause();
+      oldAudio.removeAttribute("src");
+      oldAudio.load();
+    }
+    this.equalizer?.dispose();
+    this.equalizer = null;
+    this.audioBoundToEq = false;
+    this.sourceGeneration += 1;
+    this.playGeneration += 1;
+    if (!this.attached) {
+      this.audio = null;
+      return null;
+    }
+    const nextAudio = this.createAudio();
+    this.audio = nextAudio;
+    this.bindAudio(nextAudio);
+    return nextAudio;
+  }
+
+  private playSource(audio: AudioElementLike, trackId: string, url: string): void {
+    const generation = this.loadGeneration;
+    const sourceGeneration = this.sourceGeneration;
+    const playGeneration = ++this.playGeneration;
+    if (this.sourceUsingEq) this.equalizer?.setPaused(false);
+    let promise: Promise<void>;
+    try {
+      promise = audio.play();
+    } catch (error) {
+      if (generation !== this.loadGeneration || sourceGeneration !== this.sourceGeneration || playGeneration !== this.playGeneration || this.audio !== audio) return;
+      this.setState({ isPlaying: false, isLoading: false, error: playErrorMessage(error) });
+      return;
+    }
+    if (!promise || typeof promise.then !== "function") return;
+    promise.then(
+      () => {
+        if (generation !== this.loadGeneration || sourceGeneration !== this.sourceGeneration || playGeneration !== this.playGeneration || this.state.current?.id !== trackId || this.sourceTrackId !== trackId || this.sourceUrl !== url || this.audio !== audio) return;
+        this.emitStartedIfNeeded();
+        this.setState({ isPlaying: !audio.paused, isLoading: false, error: null });
+      },
+      (error) => {
+        if (generation !== this.loadGeneration || sourceGeneration !== this.sourceGeneration || playGeneration !== this.playGeneration || this.state.current?.id !== trackId || this.sourceTrackId !== trackId || this.sourceUrl !== url || this.audio !== audio) return;
+        if (this.fallbackFromEqError()) return;
+        this.setState({ isPlaying: false, isLoading: false, error: playErrorMessage(error) });
+      },
+    );
+  }
+
+  private fallbackFromEqError(): boolean {
+    if (this.retryCount >= 1 || !this.sourceUsingEq || !this.sourceRegularUrl) return false;
+    this.retryCount += 1;
+    const trackId = this.state.current?.id ?? null;
+    if (trackId) this.eqFallbackTrackId = trackId;
+    this.disableEqState();
+    const audio = this.audio;
+    const regularUrl = this.sourceRegularUrl;
+    const position = audio && Number.isFinite(audio.currentTime) ? audio.currentTime : this.progressCurrentTime;
+    if (audio) this.replaceAudioWithRegular(audio, regularUrl, { position, shouldPlay: this.playIntent });
+    return true;
+  }
+
+  private switchSourceUrl(audio: AudioElementLike, nextUrl: string, usingEq: boolean): void {
+    const track = this.state.current;
+    if (!track) return;
+    const position = Number.isFinite(audio.currentTime) ? audio.currentTime : this.progressCurrentTime;
+    const wasPlaying = !audio.paused;
+    this.sourceUrl = nextUrl;
+    this.sourceUsingEq = usingEq;
+    this.sourceGeneration += 1;
+    audio.src = nextUrl;
+    audio.load();
+    if (position > 0) audio.currentTime = position;
+    this.setProgress({ currentTime: position });
+    if (usingEq) this.equalizer?.setPaused(!wasPlaying);
+    if (!wasPlaying) {
+      this.setState({ isPlaying: false, isLoading: false, error: null });
+      return;
+    }
+    this.playSource(audio, track.id, nextUrl);
+  }
+
+  private replaceAudioWithRegular(audio: AudioElementLike, regularUrl: string, options: { position?: number; shouldPlay?: boolean } = {}): void {
+    const track = this.state.current;
+    if (!track) return;
+    const position = options.position ?? (Number.isFinite(audio.currentTime) ? audio.currentTime : this.progressCurrentTime);
+    const shouldPlay = options.shouldPlay ?? !audio.paused;
+    const nextAudio = this.swapToCleanAudio();
+    if (!nextAudio) return;
+    this.sourceUrl = regularUrl;
+    this.sourceUsingEq = false;
+    nextAudio.src = regularUrl;
+    nextAudio.load();
+    if (position > 0) nextAudio.currentTime = position;
+    this.setProgress({ currentTime: position });
+    this.setState({ error: null, isLoading: false, isPlaying: false });
+    if (!shouldPlay) return;
+    this.playSource(nextAudio, track.id, regularUrl);
+  }
 
   setTransport(transport: PlayerTransport): void {
     this.transport = transport;
@@ -217,16 +450,22 @@ export class Player {
 
   private stopSource(): void {
     this.loadGeneration += 1;
+    this.sourceGeneration += 1;
+    this.playGeneration += 1;
     this.startedFeedbackGeneration = -1;
     this.pendingStream = null;
     const hadSource = this.sourceTrackId !== null || this.sourceUrl !== null;
     this.sourceTrackId = null;
     this.sourceUrl = null;
+    this.sourceRegularUrl = null;
+    this.sourceEqUrl = null;
+    this.sourceUsingEq = false;
     if (this.audio && hadSource) {
       this.audio.pause();
       this.audio.removeAttribute("src");
       this.audio.load();
     }
+    this.equalizer?.setPaused(true);
   }
 
   private invalidateQueueWork(): void {
@@ -257,12 +496,14 @@ export class Player {
 
   private onPlay = (): void => {
     if (!this.isCurrentSource()) return;
+    if (this.audio && this.equalizer?.isAttachedTo(this.audio)) this.equalizer.setPaused(false);
     this.emitStartedIfNeeded();
     this.setState({ isPlaying: true, isLoading: false, error: null });
   };
 
   private onPause = (): void => {
     if (!this.isCurrentSource()) return;
+    if (this.audio && this.equalizer?.isAttachedTo(this.audio)) this.equalizer.setPaused(true);
     this.setState({ isPlaying: false });
   };
 
@@ -283,11 +524,18 @@ export class Player {
       const position = this.audio && Number.isFinite(this.audio.currentTime) ? this.audio.currentTime : this.progressCurrentTime;
       this.emitFeedback("trackFinished", track, Math.max(0, position));
     }
+    if (this.state.repeat === "one") {
+      this.startedFeedbackGeneration = -1;
+      this.seek(0);
+      this.play();
+      return;
+    }
     void this.next(false);
   };
 
   private onError = (): void => {
     if (!this.isCurrentSource()) return;
+    if (this.fallbackFromEqError()) return;
     if (this.retryCount < 1) {
       this.retryCount += 1;
       void this.loadCurrent();
@@ -347,6 +595,9 @@ export class Player {
     if (!this.attached) return;
     this.invalidateQueueWork();
     this.stopSource();
+    this.equalizer?.dispose();
+    this.equalizer = null;
+    this.playIntent = false;
     if (this.audio) this.unbindAudio(this.audio);
     this.attached = false;
     this.setState({ isPlaying: false, isLoading: false });
@@ -379,12 +630,15 @@ export class Player {
     this.selectionGeneration += 1;
     this.invalidateQueueWork();
     this.retryCount = 0;
+    this.playIntent = true;
+    this.eqFallbackTrackId = null;
     this.setState({
       queue,
       index: queueIndex,
       current,
       context,
       wave: context === "wave" ? wave : null,
+      repeat: context === "wave" && this.state.repeat === "all" ? "off" : this.state.repeat,
       currentTime: 0,
       duration: current.durationMs > 0 ? current.durationMs / 1000 : 0,
       isPreview: false,
@@ -411,6 +665,8 @@ export class Player {
     this.invalidateQueueWork();
     this.stopSource();
     this.retryCount = 0;
+    this.playIntent = false;
+    this.eqFallbackTrackId = null;
     this.setState({
       queue: [],
       index: -1,
@@ -431,6 +687,8 @@ export class Player {
     if (!track) return;
     this.selectionGeneration += 1;
     this.retryCount = 0;
+    this.playIntent = true;
+    this.eqFallbackTrackId = null;
     this.setState({
       index,
       current: track,
@@ -463,27 +721,47 @@ export class Player {
       const stream = await promise;
       if (this.pendingStream?.promise === promise) this.pendingStream = null;
       if (generation !== this.loadGeneration || this.state.current?.id !== track.id || !this.attached) return;
-      const audio = this.ensureAudio();
+      let audio = this.ensureAudio();
       if (!audio) return;
+      const eqUrl = typeof stream.eqUrl === "string" && stream.eqUrl ? stream.eqUrl : null;
+      const fallbackTrack = this.eqFallbackTrackId === track.id;
+      this.sourceRegularUrl = stream.url;
+      this.sourceEqUrl = eqUrl;
+      if (this.eqSnapshot.enabled && (!eqUrl || fallbackTrack)) this.disableEqState();
+      let chosenUrl = stream.url;
+      let usingEq = false;
+      if (this.eqSnapshot.enabled && eqUrl && !fallbackTrack) {
+        if (this.audioBoundToEq && (!this.equalizer || !this.equalizer.isAttachedTo(audio))) {
+          const clean = this.swapToCleanAudio();
+          if (!clean) return;
+          audio = clean;
+        }
+        const equalizer = this.ensureEqualizer();
+        equalizer.setBands(this.eqSnapshot.bands);
+        if (equalizer.attach(audio as unknown as HTMLMediaElement)) {
+          this.audioBoundToEq = true;
+          chosenUrl = eqUrl;
+          usingEq = true;
+        } else {
+          equalizer.dispose();
+          this.equalizer = null;
+          this.audioBoundToEq = false;
+          this.disableEqState();
+        }
+      } else if (this.audioBoundToEq) {
+        const clean = this.swapToCleanAudio();
+        if (!clean) return;
+        audio = clean;
+      }
       this.sourceTrackId = track.id;
-      this.sourceUrl = stream.url;
-      audio.src = stream.url;
+      this.sourceUrl = chosenUrl;
+      this.sourceUsingEq = usingEq;
+      this.sourceGeneration += 1;
+      audio.src = chosenUrl;
       audio.load();
       this.setState({ isPreview: stream.preview });
-      const playPromise = audio.play();
-      if (playPromise && typeof playPromise.then === "function") {
-        playPromise.then(
-          () => {
-            if (generation !== this.loadGeneration || this.state.current?.id !== track.id || this.sourceTrackId !== track.id || this.sourceUrl !== stream.url) return;
-            this.emitStartedIfNeeded();
-            this.setState({ isPlaying: !audio.paused, isLoading: false });
-          },
-          (error) => {
-            if (generation !== this.loadGeneration || this.state.current?.id !== track.id || this.sourceTrackId !== track.id || this.sourceUrl !== stream.url) return;
-            this.setState({ isPlaying: false, isLoading: false, error: playErrorMessage(error) });
-          },
-        );
-      }
+      if (usingEq) this.equalizer?.setPaused(false);
+      this.playSource(audio, track.id, chosenUrl);
     } catch (error) {
       if (promise && this.pendingStream?.promise === promise) this.pendingStream = null;
       if (generation !== this.loadGeneration || this.state.current?.id !== track.id) return;
@@ -494,34 +772,24 @@ export class Player {
   play(): void {
     const current = this.state.current;
     if (!current) return;
+    this.playIntent = true;
     const audio = this.ensureAudio();
     if (!audio) return;
     if (!audio.src || this.sourceTrackId !== current.id || this.sourceUrl === null) {
       void this.loadCurrent();
       return;
     }
-    const generation = this.loadGeneration;
-    const trackId = current.id;
-    const url = this.sourceUrl;
-    const promise = audio.play();
-    if (promise && typeof promise.then === "function") {
-      promise.then(
-        () => {
-          if (generation !== this.loadGeneration || this.state.current?.id !== trackId || this.sourceTrackId !== trackId || this.sourceUrl !== url) return;
-          this.emitStartedIfNeeded();
-          this.setState({ isPlaying: !audio.paused, isLoading: false, error: null });
-        },
-        (error) => {
-          if (generation !== this.loadGeneration || this.state.current?.id !== trackId || this.sourceTrackId !== trackId || this.sourceUrl !== url) return;
-          this.setState({ isPlaying: false, isLoading: false, error: playErrorMessage(error) });
-        },
-      );
-    }
+    this.playSource(audio, current.id, this.sourceUrl);
   }
 
   pause(): void {
+    this.playIntent = false;
+    this.playGeneration += 1;
     this.audio?.pause();
-    if (this.isCurrentSource()) this.setState({ isPlaying: false });
+    if (this.isCurrentSource()) {
+      this.equalizer?.setPaused(true);
+      this.setState({ isPlaying: false });
+    }
   }
 
   toggle(): void {
@@ -540,6 +808,10 @@ export class Player {
       this.startIndex(index + 1);
       return;
     }
+    if (this.state.repeat === "all" && context !== "wave" && queue.length > 0) {
+      this.startIndex(0);
+      return;
+    }
     if (context === "wave" && wave && this.transport?.nextWave) {
       if (this.loadingMore) return;
       const generation = this.queueGeneration;
@@ -547,6 +819,7 @@ export class Player {
       const requestId = ++this.waveRequestId;
       this.loadingMore = true;
       this.stopSource();
+      this.playIntent = true;
       this.setState({ isLoading: true, isPlaying: false, error: null });
       try {
         const queueIds = queue.slice(-WAVE_QUEUE_WINDOW).map((track) => track.id);
@@ -565,6 +838,7 @@ export class Player {
           this.startIndex(nextIndex);
         } else {
           this.stopSource();
+          this.playIntent = false;
           this.setState({
             isLoading: false,
             isPlaying: false,
@@ -573,6 +847,7 @@ export class Player {
         }
       } catch (error) {
         if (requestId !== this.waveRequestId || generation !== this.queueGeneration) return;
+        this.playIntent = false;
         this.setState({ isLoading: false, isPlaying: false, error: messageOf(error) });
       } finally {
         if (requestId === this.waveRequestId) this.loadingMore = false;
@@ -580,6 +855,7 @@ export class Player {
       return;
     }
     this.stopSource();
+    this.playIntent = false;
     this.setState({ isPlaying: false, isLoading: false });
   }
 

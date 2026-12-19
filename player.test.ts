@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Player, type AudioElementLike, type PlayerTransport } from "./player.ts";
+import type { EqualizerLike } from "./equalizer.ts";
 import type { StreamInfo, Track, WaveBatch, WaveFeedback } from "./types.ts";
 
 class FakeAudio implements AudioElementLike {
@@ -620,6 +621,401 @@ test("playNow caps the queue at 100 while preserving the selected track", async 
   assert.equal(snapshot.queue.length, 100);
   assert.equal(snapshot.current?.id, "121");
   assert.equal(snapshot.queue[snapshot.index]?.id, "121");
+});
+
+class FakeEqualizer implements EqualizerLike {
+  created = 0;
+  attachCalls = 0;
+  attachedAudio: unknown = null;
+  disposed = 0;
+  bands: number[] = [0, 0, 0, 0, 0];
+  pausedCalls: boolean[] = [];
+  attachOk = true;
+
+  ensureGraph(): boolean {
+    if (this.created === 0) this.created = 1;
+    return true;
+  }
+
+  attach(audio: HTMLMediaElement): boolean {
+    this.attachCalls += 1;
+    if (!this.attachOk) return false;
+    this.attachedAudio = audio;
+    return true;
+  }
+
+  isAttachedTo(audio: unknown): boolean {
+    return this.attachedAudio === audio;
+  }
+
+  setBands(bands: number[]): void {
+    this.bands = [...bands];
+  }
+
+  setPaused(paused: boolean): void {
+    this.pausedCalls.push(paused);
+  }
+
+  dispose(): void {
+    this.disposed += 1;
+    this.attachedAudio = null;
+  }
+}
+
+function streamWithEq(trackId: string, eqUrl?: string): StreamInfo {
+  const base: StreamInfo & { eqUrl?: string } = { url: `https://api.music.yandex.net/get-mp3/${trackId}`, preview: false, expiresAt: Date.now() + 45_000 };
+  if (eqUrl !== undefined) base.eqUrl = eqUrl;
+  return base;
+}
+
+test("repeat cycles off, all, one, off and wave only off or one", async () => {
+  const plain = new Player();
+  assert.equal(plain.getSnapshot().repeat, "off");
+  plain.cycleRepeat();
+  assert.equal(plain.getSnapshot().repeat, "all");
+  plain.cycleRepeat();
+  assert.equal(plain.getSnapshot().repeat, "one");
+  plain.cycleRepeat();
+  assert.equal(plain.getSnapshot().repeat, "off");
+
+  const audio = new FakeAudio();
+  const wavePlayer = new Player({ createAudio: () => audio, transport: { resolveStream: async (id) => stream(id) } });
+  wavePlayer.attachAudio();
+  wavePlayer.playNow([track("a")], 0, "wave", { sessionId: "s1", batchId: "b1" });
+  await flush();
+  assert.equal(wavePlayer.getSnapshot().repeat, "off");
+  wavePlayer.cycleRepeat();
+  assert.equal(wavePlayer.getSnapshot().repeat, "one");
+  wavePlayer.cycleRepeat();
+  assert.equal(wavePlayer.getSnapshot().repeat, "off");
+});
+
+test("manual next bypasses repeat one", async () => {
+  const audio = new FakeAudio();
+  const player = new Player({ createAudio: () => audio, transport: { resolveStream: async (id) => stream(id) } });
+  player.attachAudio();
+  player.playNow([track("a"), track("b")], 0);
+  await flush();
+  player.cycleRepeat();
+  player.cycleRepeat();
+  assert.equal(player.getSnapshot().repeat, "one");
+  await player.next();
+  await flush();
+  assert.equal(player.getSnapshot().current?.id, "b");
+});
+
+test("repeat one on ended restarts source without RPC and starts a new wave pass", async () => {
+  const audio = new FakeAudio();
+  const feedback: WaveFeedback[] = [];
+  const resolved: string[] = [];
+  const player = new Player({
+    createAudio: () => audio,
+    transport: {
+      resolveStream: async (id) => {
+        resolved.push(id);
+        return stream(id);
+      },
+      waveFeedback: async (event) => {
+        feedback.push(event);
+        return true;
+      },
+    },
+  });
+  player.attachAudio();
+  player.playNow([track("a")], 0, "wave", { sessionId: "s1", batchId: "b1" });
+  await flush();
+  player.cycleRepeat();
+  assert.equal(player.getSnapshot().repeat, "one");
+  audio.currentTime = 240;
+  audio.emit("ended");
+  await flush();
+  assert.equal(resolved.length, 1);
+  assert.equal(player.getSnapshot().current?.id, "a");
+  assert.equal(player.getSnapshot().isPlaying, true);
+  assert.equal(audio.currentTime, 0);
+  assert.equal(feedback.filter((event) => event.type === "trackStarted").length, 2);
+  const finished = feedback.filter((event) => event.type === "trackFinished");
+  assert.equal(finished.length, 1);
+  assert.equal(finished[0]?.totalPlayedSeconds, 240);
+});
+
+test("repeat all loops the queue on ended", async () => {
+  const audio = new FakeAudio();
+  const resolved: string[] = [];
+  const player = new Player({
+    createAudio: () => audio,
+    transport: {
+      resolveStream: async (id) => {
+        resolved.push(id);
+        return stream(id);
+      },
+    },
+  });
+  player.attachAudio();
+  player.playNow([track("a"), track("b")], 1);
+  await flush();
+  player.cycleRepeat();
+  assert.equal(player.getSnapshot().repeat, "all");
+  audio.currentTime = 10;
+  audio.emit("ended");
+  await flush();
+  assert.equal(player.getSnapshot().current?.id, "a");
+  assert.deepEqual(resolved, ["b", "a"]);
+});
+
+test("eq switches to eqUrl without RPC or feedback duplication and replaces audio on disable", async () => {
+  const firstAudio = new FakeAudio();
+  const secondAudio = new FakeAudio();
+  let created = 0;
+  const eq = new FakeEqualizer();
+  const feedback: WaveFeedback[] = [];
+  const resolved: string[] = [];
+  const player = new Player({
+    createAudio: () => {
+      created += 1;
+      return created === 1 ? firstAudio : secondAudio;
+    },
+    createEqualizer: () => eq,
+    transport: {
+      resolveStream: async (id) => {
+        resolved.push(id);
+        return streamWithEq(id, `/api/v1/plugins/yandex-music/http/audio?id=${id}`);
+      },
+      waveFeedback: async (event) => {
+        feedback.push(event);
+        return true;
+      },
+    },
+  });
+  player.attachAudio();
+  player.setVolume(0.4);
+  player.playNow([track("a")], 0, "wave", { sessionId: "s1", batchId: "b1" });
+  await flush();
+  assert.equal(firstAudio.src, "https://api.music.yandex.net/get-mp3/a");
+  firstAudio.currentTime = 42;
+  player.setEqEnabled(true);
+  await flush();
+  assert.equal(eq.created, 1);
+  assert.equal(eq.attachCalls, 1);
+  assert.equal(firstAudio.src, "/api/v1/plugins/yandex-music/http/audio?id=a");
+  assert.equal(firstAudio.currentTime, 42);
+  assert.equal(firstAudio.volume, 0.4);
+  assert.equal(firstAudio.paused, false);
+  assert.equal(player.getSnapshot().isPlaying, true);
+  assert.equal(resolved.length, 1);
+  assert.equal(feedback.filter((event) => event.type === "trackStarted").length, 1);
+
+  firstAudio.emit("pause");
+  assert.equal(eq.pausedCalls.at(-1), true);
+  firstAudio.emit("play");
+  assert.equal(eq.pausedCalls.at(-1), false);
+
+  player.pause();
+  firstAudio.currentTime = 50;
+  player.setEqEnabled(false);
+  await flush();
+  assert.equal(created, 2);
+  assert.equal(secondAudio.src, "https://api.music.yandex.net/get-mp3/a");
+  assert.equal(secondAudio.currentTime, 50);
+  assert.equal(secondAudio.volume, 0.4);
+  assert.equal(secondAudio.paused, true);
+  assert.equal(eq.attachedAudio, null);
+  assert.ok(eq.disposed >= 1);
+  assert.equal(resolved.length, 1);
+  assert.equal(feedback.filter((event) => event.type === "trackStarted").length, 1);
+});
+
+test("eq falls back to regular url when eqUrl is unavailable", async () => {
+  const audio = new FakeAudio();
+  const eq = new FakeEqualizer();
+  const player = new Player({
+    createAudio: () => audio,
+    createEqualizer: () => eq,
+    transport: { resolveStream: async (id) => stream(id) },
+  });
+  player.attachAudio();
+  player.playNow([track("a")], 0);
+  await flush();
+  player.setEqEnabled(true);
+  await flush();
+  assert.equal(audio.src, "https://api.music.yandex.net/get-mp3/a");
+  assert.equal(eq.attachCalls, 0);
+  assert.equal(player.getEqSnapshot().enabled, false);
+});
+
+test("eq uses clean audio for a regular track and disables itself", async () => {
+  const firstAudio = new FakeAudio();
+  const secondAudio = new FakeAudio();
+  let created = 0;
+  const eq = new FakeEqualizer();
+  const player = new Player({
+    createAudio: () => {
+      created += 1;
+      return created === 1 ? firstAudio : secondAudio;
+    },
+    createEqualizer: () => eq,
+    transport: {
+      resolveStream: async (id) => (id === "a" ? streamWithEq(id, `/eq/${id}`) : stream(id)),
+    },
+  });
+  player.attachAudio();
+  player.playNow([track("a"), track("b")], 0);
+  await flush();
+  player.setEqEnabled(true);
+  await flush();
+  assert.equal(firstAudio.src, "/eq/a");
+  await player.next();
+  await flush();
+  assert.equal(created, 2);
+  assert.equal(secondAudio.src, "https://api.music.yandex.net/get-mp3/b");
+  assert.equal(firstAudio.src, "");
+  assert.equal(player.getEqSnapshot().enabled, false);
+  assert.equal(player.getSnapshot().isPlaying, true);
+});
+
+test("attaching a fresh audio after detach replaces a closed eq graph", async () => {
+  const firstAudio = new FakeAudio();
+  const secondAudio = new FakeAudio();
+  let created = 0;
+  const eq = new FakeEqualizer();
+  const player = new Player({
+    createAudio: () => {
+      created += 1;
+      return created === 1 ? firstAudio : secondAudio;
+    },
+    createEqualizer: () => eq,
+    transport: { resolveStream: async (id) => streamWithEq(id, `/eq/${id}`) },
+  });
+  player.attachAudio();
+  player.playNow([track("a")], 0);
+  await flush();
+  player.setEqEnabled(true);
+  await flush();
+  assert.equal(firstAudio.src, "/eq/a");
+  player.detachAudio();
+  player.attachAudio();
+  player.play();
+  await flush();
+  assert.equal(created, 2);
+  assert.equal(secondAudio.src, "/eq/a");
+  assert.equal(player.getSnapshot().isPlaying, true);
+});
+
+test("eq error fallback preserves intent and position and clears the error", async () => {
+  const firstAudio = new FakeAudio();
+  const secondAudio = new FakeAudio();
+  let created = 0;
+  const eq = new FakeEqualizer();
+  const player = new Player({
+    createAudio: () => {
+      created += 1;
+      return created === 1 ? firstAudio : secondAudio;
+    },
+    createEqualizer: () => eq,
+    transport: { resolveStream: async (id) => streamWithEq(id, `/eq/${id}`) },
+  });
+  player.attachAudio();
+  player.playNow([track("a")], 0);
+  await flush();
+  player.setEqEnabled(true);
+  await flush();
+  firstAudio.currentTime = 33;
+  firstAudio.paused = true;
+  firstAudio.emit("error");
+  await flush();
+  assert.equal(created, 2);
+  assert.equal(secondAudio.src, "https://api.music.yandex.net/get-mp3/a");
+  assert.equal(secondAudio.currentTime, 33);
+  assert.ok(secondAudio.playCalls >= 1);
+  assert.equal(player.getEqSnapshot().enabled, false);
+  assert.equal(player.getSnapshot().error, null);
+  assert.equal(player.getSnapshot().isPlaying, true);
+});
+
+test("manual eq retry after fallback succeeds without a new RPC", async () => {
+  const firstAudio = new FakeAudio();
+  const secondAudio = new FakeAudio();
+  let created = 0;
+  const eq = new FakeEqualizer();
+  const resolved: string[] = [];
+  const player = new Player({
+    createAudio: () => {
+      created += 1;
+      return created === 1 ? firstAudio : secondAudio;
+    },
+    createEqualizer: () => eq,
+    transport: {
+      resolveStream: async (id) => {
+        resolved.push(id);
+        return streamWithEq(id, `/eq/${id}`);
+      },
+    },
+  });
+  player.attachAudio();
+  player.playNow([track("a")], 0);
+  await flush();
+  player.setEqEnabled(true);
+  await flush();
+  firstAudio.currentTime = 33;
+  firstAudio.paused = true;
+  firstAudio.emit("error");
+  await flush();
+  assert.equal(player.getEqSnapshot().enabled, false);
+  assert.equal(player.getSnapshot().error, null);
+
+  player.setEqEnabled(true);
+  await flush();
+  assert.equal(player.getEqSnapshot().enabled, true);
+  assert.equal(secondAudio.src, "/eq/a");
+  assert.equal(secondAudio.currentTime, 33);
+  assert.equal(resolved.length, 1);
+  assert.equal(player.getSnapshot().isPlaying, true);
+  assert.equal(player.getSnapshot().error, null);
+});
+
+test("rapid eq on/off ignores a late rejection from the old audio", async () => {
+  const firstAudio = new FakeAudio();
+  const secondAudio = new FakeAudio();
+  let created = 0;
+  const eq = new FakeEqualizer();
+  const player = new Player({
+    createAudio: () => {
+      created += 1;
+      return created === 1 ? firstAudio : secondAudio;
+    },
+    createEqualizer: () => eq,
+    transport: { resolveStream: async (id) => streamWithEq(id, `/eq/${id}`) },
+  });
+  player.attachAudio();
+  player.playNow([track("a")], 0);
+  await flush();
+  firstAudio.deferNextPlay = true;
+  player.setEqEnabled(true);
+  assert.ok(firstAudio.pendingPlay);
+  const stalePlay = firstAudio.pendingPlay;
+  player.setEqEnabled(false);
+  await flush();
+  stalePlay.reject(new Error("late reject"));
+  await flush();
+  assert.equal(created, 2);
+  assert.equal(player.getEqSnapshot().enabled, false);
+  assert.equal(player.getSnapshot().error, null);
+  assert.equal(player.getSnapshot().isPlaying, true);
+});
+
+test("eq presets and manual bands update eq snapshot and equalizer", () => {
+  const eq = new FakeEqualizer();
+  const player = new Player({ createEqualizer: () => eq });
+  let calls = 0;
+  const unsubscribe = player.subscribeEq(() => calls += 1);
+  player.setEqPreset("bass");
+  assert.equal(player.getEqSnapshot().preset, "bass");
+  assert.deepEqual(player.getEqSnapshot().bands, [5, 3, 1, 0, 0]);
+  player.setEqBand(2, 12);
+  assert.equal(player.getEqSnapshot().preset, "manual");
+  assert.equal(player.getEqSnapshot().bands[2], 6);
+  assert.equal(calls, 2);
+  unsubscribe();
 });
 
 test("selection generation advances on user switches and queue clear", async () => {

@@ -21,6 +21,7 @@ export interface StreamInfo {
   url: string;
   preview: boolean;
   expiresAt: number;
+  eqUrl?: string;
 }
 
 export interface WaveBatch {

@@ -1,7 +1,8 @@
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { AUDIO_ROUTE_PATH, AudioProxy } from "./audio-proxy.ts";
 import { DeviceAuth } from "./device-auth.ts";
-import { YandexService, toPublicError } from "./yandex.ts";
+import { YandexPublicError, YandexService, toPublicError } from "./yandex.ts";
 
 const trackSchema = z.object({
   id: z.string(),
@@ -34,6 +35,7 @@ const streamSchema = z.object({
   url: z.string(),
   preview: z.boolean(),
   expiresAt: z.number(),
+  eqUrl: z.string().optional(),
 });
 
 const waveBatchSchema = z.object({
@@ -156,6 +158,8 @@ export default function plugin(bb: BbPluginApi) {
     },
   });
 
+  const audio = new AudioProxy();
+  let lifecycleGeneration = 0;
   let ownTokenWrite = false;
   const deviceAuth = new DeviceAuth({
     setToken: async (token) => {
@@ -169,10 +173,14 @@ export default function plugin(bb: BbPluginApi) {
   });
 
   settings.onChange(() => {
+    lifecycleGeneration += 1;
+    audio.clear();
     yandex.resetAuthorizedClient();
     bb.realtime.publish("settings-changed", {});
     if (!ownTokenWrite) deviceAuth.invalidate();
   });
+
+  bb.http.route("GET", AUDIO_ROUTE_PATH, (context) => audio.handle(context.req.raw), { auth: "local" });
 
   bb.rpc.register(rpcContract, {
     account: () => safe(() => yandex.account()),
@@ -190,7 +198,15 @@ export default function plugin(bb: BbPluginApi) {
     like_toggle: ({ trackId, liked }) => safe(async () => ({ liked: await yandex.likeToggle(trackId, liked) })),
     playlists: () => safe(async () => ({ playlists: await yandex.playlists() })),
     playlist_tracks: ({ kind }) => safe(() => yandex.playlistTracks(kind)),
-    stream: ({ trackId }) => safe(() => yandex.stream(trackId)),
+    stream: ({ trackId }) => safe(async () => {
+      const generation = lifecycleGeneration;
+      const info = await yandex.stream(trackId);
+      if (generation !== lifecycleGeneration) {
+        throw new YandexPublicError("AUTH_CHANGED", "Настройки аккаунта изменились. Попробуйте ещё раз.");
+      }
+      const eqUrl = audio.register(info.url);
+      return eqUrl ? { ...info, eqUrl } : info;
+    }),
     wave_start: () => safe(() => yandex.waveStart()),
     wave_next: ({ sessionId, batchId, queue }) => safe(() => yandex.waveNext(sessionId, batchId, queue)),
     wave_feedback: async (feedback) => {
@@ -204,6 +220,8 @@ export default function plugin(bb: BbPluginApi) {
   });
 
   bb.onDispose(() => {
+    lifecycleGeneration += 1;
+    audio.clear();
     deviceAuth.dispose();
     bb.log.info("Yandex Music disposed");
   });
