@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { Player, type AudioElementLike, type PlayerTransport } from "./player.ts";
 import type { EqualizerLike } from "./equalizer.ts";
 import type { StreamInfo, Track, WaveBatch, WaveFeedback } from "./types.ts";
+import { bindMediaSession } from "./media-session.ts";
 
 class FakeAudio implements AudioElementLike {
   src = "";
@@ -103,6 +104,66 @@ function deferred<T>() {
   });
   return { promise, resolve, reject };
 }
+
+test("pause during stream loading prevents autoplay and resume reuses the source", async () => {
+  const audio = new FakeAudio();
+  const pending = deferred<StreamInfo>();
+  let resolved = 0;
+  const player = new Player({
+    createAudio: () => audio,
+    transport: {
+      resolveStream: async () => {
+        resolved += 1;
+        return pending.promise;
+      },
+    },
+  });
+  player.attachAudio();
+  player.playNow([track("a")], 0);
+  player.play();
+  player.pause();
+  player.pause();
+  pending.resolve(stream("a"));
+  await flush();
+  assert.equal(resolved, 1);
+  assert.equal(audio.playCalls, 0);
+  assert.equal(player.getSnapshot().isLoading, false);
+  player.play();
+  await flush();
+  assert.equal(resolved, 1);
+  assert.equal(audio.playCalls, 1);
+  assert.equal(player.getSnapshot().isPlaying, true);
+});
+
+test("pause and resume while waiting for the next wave avoids duplicate streams", async () => {
+  const audio = new FakeAudio();
+  const wave = deferred<WaveBatch>();
+  const resolved: string[] = [];
+  const player = new Player({
+    createAudio: () => audio,
+    transport: {
+      resolveStream: async (id) => {
+        resolved.push(id);
+        return stream(id);
+      },
+      nextWave: async () => wave.promise,
+    },
+  });
+  player.attachAudio();
+  player.playNow([track("1")], 0, "wave", { sessionId: "session-1", batchId: null });
+  await flush();
+  const next = player.next();
+  player.pause();
+  player.play();
+  assert.deepEqual(resolved, ["1"]);
+  wave.resolve({ sessionId: "session-1", batchId: "batch-2", tracks: [track("2")], terminated: false });
+  await next;
+  await flush();
+  assert.deepEqual(resolved, ["1", "2"]);
+  assert.equal(player.getSnapshot().current?.id, "2");
+  assert.equal(audio.playCalls, 2);
+  assert.equal(player.getSnapshot().isPlaying, true);
+});
 
 test("playNow resolves stream, plays, and emits started after playback starts", async () => {
   const audio = new FakeAudio();
@@ -1040,4 +1101,202 @@ test("selection generation advances on user switches and queue clear", async () 
   assert.ok(afterPrev > afterSwitch);
   player.clearQueue();
   assert.ok(player.getSelectionGeneration() > afterPrev);
+});
+
+class FakeMediaMetadata {
+  title: string;
+  artist: string;
+  album: string;
+  artwork: MediaImage[];
+  constructor(init: MediaMetadataInit = {}) {
+    this.title = init.title ?? "";
+    this.artist = init.artist ?? "";
+    this.album = init.album ?? "";
+    this.artwork = init.artwork ? [...init.artwork] : [];
+  }
+}
+
+class FakeMediaSession {
+  metadata: MediaMetadata | null = null;
+  playbackState: MediaSessionPlaybackState = "none";
+  readonly handlers = new Map<MediaSessionAction, () => void>();
+  readonly unsupported = new Set<MediaSessionAction>();
+  setActionHandler(action: MediaSessionAction, handler: (() => void) | null): void {
+    if (this.unsupported.has(action)) throw new Error("unsupported action");
+    if (handler) this.handlers.set(action, handler);
+    else this.handlers.delete(action);
+  }
+}
+
+function bind(player: Player, session: FakeMediaSession): () => void {
+  return bindMediaSession(player, session as unknown as MediaSession, FakeMediaMetadata as unknown as typeof MediaMetadata);
+}
+
+test("media session mirrors metadata, playback state and transport controls", async () => {
+  const audio = new FakeAudio();
+  const resolved: string[] = [];
+  const player = new Player({
+    createAudio: () => audio,
+    transport: {
+      resolveStream: async (id) => {
+        resolved.push(id);
+        return stream(id);
+      },
+    },
+  });
+  const session = new FakeMediaSession();
+  const release = bind(player, session);
+  player.attachAudio();
+  player.playNow([{ ...track("1"), coverUrl: "https://example.com/1.jpg" }, track("2")], 0);
+  await flush();
+  assert.equal(session.metadata?.title, "Track 1");
+  assert.equal(session.metadata?.artist, "Artist");
+  assert.deepEqual(session.metadata?.artwork, [{ src: "https://example.com/1.jpg" }]);
+  assert.equal(session.playbackState, "playing");
+  for (const action of ["play", "pause", "previoustrack", "nexttrack"] as const) assert.ok(session.handlers.has(action));
+  session.handlers.get("pause")?.();
+  assert.equal(player.getSnapshot().isPlaying, false);
+  assert.equal(session.playbackState, "paused");
+  session.handlers.get("play")?.();
+  await flush();
+  assert.equal(player.getSnapshot().isPlaying, true);
+  assert.equal(session.playbackState, "playing");
+  session.handlers.get("nexttrack")?.();
+  await flush();
+  assert.equal(player.getSnapshot().current?.id, "2");
+  assert.equal(session.metadata?.title, "Track 2");
+  session.handlers.get("previoustrack")?.();
+  await flush();
+  assert.equal(player.getSnapshot().current?.id, "1");
+  assert.equal(session.metadata?.title, "Track 1");
+  assert.deepEqual(resolved, ["1", "2", "1"]);
+  release();
+});
+
+test("pause during a deferred play keeps playback paused when the play event arrives late", async () => {
+  const audio = new FakeAudio();
+  const player = new Player({
+    createAudio: () => audio,
+    transport: { resolveStream: async (id) => stream(id) },
+  });
+  const session = new FakeMediaSession();
+  const release = bind(player, session);
+  player.attachAudio();
+  player.playNow([track("1")], 0);
+  await flush();
+  session.handlers.get("pause")!();
+  audio.deferNextPlay = true;
+  session.handlers.get("play")!();
+  assert.ok(audio.pendingPlay);
+  session.handlers.get("pause")!();
+  audio.pendingPlay.resolve();
+  await flush();
+  assert.equal(audio.paused, true);
+  assert.equal(player.getSnapshot().isPlaying, false);
+  assert.equal(session.playbackState, "paused");
+  release();
+});
+
+test("media session resumes after an external pause while buffering", async () => {
+  const audio = new FakeAudio();
+  const player = new Player({
+    createAudio: () => audio,
+    transport: { resolveStream: async (id) => stream(id) },
+  });
+  const session = new FakeMediaSession();
+  const release = bind(player, session);
+  player.attachAudio();
+  player.playNow([track("1")]);
+  await flush();
+  audio.emit("waiting");
+  audio.pause();
+  session.handlers.get("play")!();
+  await flush();
+  assert.equal(audio.paused, false);
+  assert.equal(session.playbackState, "playing");
+  release();
+});
+
+test("media session releases only its state on clear queue and unmount, and remounts", async () => {
+  const audio = new FakeAudio();
+  const player = new Player({
+    createAudio: () => audio,
+    transport: { resolveStream: async (id) => stream(id) },
+  });
+  const session = new FakeMediaSession();
+  const other = () => {};
+  session.handlers.set("seekto", other);
+  const release = bind(player, session);
+  player.attachAudio();
+  player.playNow([track("1")], 0);
+  await flush();
+  player.detachAudio();
+  await flush();
+  assert.equal(session.metadata?.title, "Track 1");
+  assert.equal(session.playbackState, "paused");
+  player.clearQueue();
+  assert.equal(session.metadata === null, true);
+  assert.equal(session.playbackState, "none");
+  assert.equal(session.handlers.get("seekto"), other);
+  assert.equal(session.handlers.has("play"), false);
+  player.attachAudio();
+  player.playNow([track("2")], 0);
+  await flush();
+  assert.equal(session.metadata?.title, "Track 2");
+  assert.equal(session.handlers.has("nexttrack"), true);
+  assert.equal(session.playbackState, "playing");
+  release();
+  assert.equal(session.metadata === null, true);
+  assert.equal(session.playbackState, "none");
+  assert.equal(session.handlers.has("play"), false);
+  assert.equal(session.handlers.get("seekto"), other);
+  player.playNow([track("3")], 0);
+  await flush();
+  assert.equal(session.metadata === null, true);
+  assert.equal(session.handlers.has("play"), false);
+  const remount = bind(player, session);
+  assert.equal(session.metadata?.title, "Track 3");
+  assert.equal(session.handlers.has("play"), true);
+  remount();
+});
+
+test("media session tolerates idle state, unsupported APIs and invalid artwork", async () => {
+  const player = new Player({ createAudio: () => new FakeAudio() });
+  const session = new FakeMediaSession();
+  const otherMetadata = new FakeMediaMetadata({ title: "Other" });
+  const otherHandler = () => {};
+  session.metadata = otherMetadata as unknown as MediaMetadata;
+  session.playbackState = "playing";
+  session.handlers.set("play", otherHandler);
+  const release = bind(player, session);
+  assert.equal(session.metadata, otherMetadata as unknown as MediaMetadata);
+  assert.equal(session.playbackState, "playing");
+  assert.equal(session.handlers.get("play"), otherHandler);
+  release();
+  assert.equal(session.metadata, otherMetadata as unknown as MediaMetadata);
+  assert.equal(session.playbackState, "playing");
+  assert.equal(session.handlers.get("play"), otherHandler);
+  const noSession = bindMediaSession(player, null);
+  noSession();
+  const generic = bindMediaSession(player);
+  generic();
+  const audio = new FakeAudio();
+  const withTrack = new Player({
+    createAudio: () => audio,
+    transport: { resolveStream: async (id) => stream(id) },
+  });
+  withTrack.attachAudio();
+  withTrack.playNow([{ ...track("9"), coverUrl: "not a url" }], 0);
+  await flush();
+  const limited = new FakeMediaSession();
+  limited.unsupported.add("nexttrack");
+  const releaseLimited = bind(withTrack, limited);
+  assert.equal(limited.metadata?.title, "Track 9");
+  assert.equal(limited.metadata?.artwork.length, 0);
+  assert.equal(limited.playbackState, "playing");
+  assert.equal(limited.handlers.has("nexttrack"), false);
+  assert.equal(limited.handlers.has("play"), true);
+  releaseLimited();
+  assert.equal(limited.metadata, null);
+  assert.equal(limited.playbackState, "none");
 });

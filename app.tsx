@@ -3,6 +3,7 @@ import { definePluginApp, useBbNavigate, useRealtime, useRpc } from "@get-bb/plu
 import type { rpcContract } from "./server.ts";
 import type { AccountInfo, PlaylistSummary, Track } from "./types.ts";
 import { getSharedPlayer, type Player, type RepeatMode } from "./player.ts";
+import { bindMediaSession } from "./media-session.ts";
 import { EQ_FREQUENCIES, type EqPreset } from "./equalizer.ts";
 import { accountIdentity, LatestGeneration } from "./latest.ts";
 import { Icon, YandexMusicLogo } from "@/components/ui/icon";
@@ -102,7 +103,11 @@ function PlayerOverlay() {
   useEffect(() => {
     const player = getSharedPlayer();
     player.attachAudio();
-    return () => player.detachAudio();
+    const releaseMediaSession = bindMediaSession(player);
+    return () => {
+      releaseMediaSession();
+      player.detachAudio();
+    };
   }, []);
   return null;
 }

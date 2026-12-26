@@ -496,6 +496,7 @@ export class Player {
 
   private onPlay = (): void => {
     if (!this.isCurrentSource()) return;
+    if (this.audio?.paused) return;
     if (this.audio && this.equalizer?.isAttachedTo(this.audio)) this.equalizer.setPaused(false);
     this.emitStartedIfNeeded();
     this.setState({ isPlaying: true, isLoading: false, error: null });
@@ -682,12 +683,12 @@ export class Player {
     });
   }
 
-  private startIndex(index: number): void {
+  private startIndex(index: number, autoplay = true): void {
     const track = this.state.queue[index];
     if (!track) return;
     this.selectionGeneration += 1;
     this.retryCount = 0;
-    this.playIntent = true;
+    this.playIntent = autoplay;
     this.eqFallbackTrackId = null;
     this.setState({
       index,
@@ -696,10 +697,10 @@ export class Player {
       duration: track.durationMs > 0 ? track.durationMs / 1000 : 0,
       isPreview: false,
       error: null,
-      isLoading: true,
+      isLoading: autoplay,
       isPlaying: false,
     });
-    void this.loadCurrent();
+    if (autoplay) void this.loadCurrent();
   }
 
   private async loadCurrent(): Promise<void> {
@@ -760,8 +761,12 @@ export class Player {
       audio.src = chosenUrl;
       audio.load();
       this.setState({ isPreview: stream.preview });
-      if (usingEq) this.equalizer?.setPaused(false);
-      this.playSource(audio, track.id, chosenUrl);
+      if (usingEq) this.equalizer?.setPaused(!this.playIntent);
+      if (this.playIntent) {
+        this.playSource(audio, track.id, chosenUrl);
+      } else {
+        this.setState({ isLoading: false, isPlaying: false });
+      }
     } catch (error) {
       if (promise && this.pendingStream?.promise === promise) this.pendingStream = null;
       if (generation !== this.loadGeneration || this.state.current?.id !== track.id) return;
@@ -773,6 +778,7 @@ export class Player {
     const current = this.state.current;
     if (!current) return;
     this.playIntent = true;
+    if (this.loadingMore) return;
     const audio = this.ensureAudio();
     if (!audio) return;
     if (!audio.src || this.sourceTrackId !== current.id || this.sourceUrl === null) {
@@ -783,6 +789,7 @@ export class Player {
   }
 
   pause(): void {
+    if (!this.playIntent && !this.state.isPlaying) return;
     this.playIntent = false;
     this.playGeneration += 1;
     this.audio?.pause();
@@ -835,7 +842,7 @@ export class Player {
             wave: { sessionId: batch.sessionId, batchId: batch.batchId },
             isLoading: false,
           });
-          this.startIndex(nextIndex);
+          this.startIndex(nextIndex, this.playIntent);
         } else {
           this.stopSource();
           this.playIntent = false;
